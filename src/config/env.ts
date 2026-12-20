@@ -49,3 +49,33 @@ export function getDatabaseConfig(): DatabaseConfig {
     databaseName: result.data.MONGODB_DB_NAME,
   };
 }
+
+// Authentication configuration validation
+const authConfigSchema = z.object({
+  BETTER_AUTH_SECRET: z.string().min(32),
+  BETTER_AUTH_URL: z.url(),
+  CLIENT_URL: z.url(),
+  GOOGLE_CLIENT_ID: z.string().optional(),
+  GOOGLE_CLIENT_SECRET: z.string().optional(),
+});
+
+export function getAuthConfig() {
+  // Environment variables লোড করা
+  loadDotenv({ quiet: true });
+
+  const result = authConfigSchema.safeParse(process.env);
+
+  if (!result.success) {
+    const fields = [
+      ...new Set(
+        result.error.issues.map((issue) => issue.path[0]),
+      ),
+    ];
+
+    throw new Error(
+      `Authentication configuration invalid: ${fields.join(", ")}`,
+    );
+  }
+
+  return result.data;
+}
