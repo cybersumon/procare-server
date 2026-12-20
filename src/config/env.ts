@@ -1,0 +1,51 @@
+import { setServers } from "node:dns";
+import { isIP } from "node:net";
+import process from "node:process";
+
+import { config as loadDotenv } from "dotenv";
+import { z } from "zod";
+
+const databaseConfigSchema = z.object({
+  MONGODB_URI: z.string().trim().regex(/^mongodb(?:\+srv)?:\/\//),
+  MONGODB_DB_NAME: z.string().trim().min(1),
+  MONGODB_DNS_SERVERS: z
+    .string()
+    .trim()
+    .min(1)
+    .transform((value) => value.split(",").map((server) => server.trim()))
+    .refine((servers) => servers.every((server) => isIP(server) !== 0))
+    .optional(),
+});
+
+let appliedDnsServers: string | undefined;
+
+export interface DatabaseConfig {
+  uri: string;
+  databaseName: string;
+}
+
+export function getDatabaseConfig(): DatabaseConfig {
+  // কেবল ডেটাবেস ব্যবহারের সময় স্থানীয় .env লোড ও প্রয়োজনীয় মান যাচাই করি।
+  loadDotenv({ quiet: true });
+
+  const result = databaseConfigSchema.safeParse(process.env);
+  if (!result.success) {
+    const fields = [...new Set(result.error.issues.map((issue) => issue.path[0]))];
+    throw new Error(`MongoDB configuration missing or invalid: ${fields.join(", ")}.`);
+  }
+
+  const dnsServers = result.data.MONGODB_DNS_SERVERS;
+  if (dnsServers) {
+    const dnsServerKey = dnsServers.join(",");
+    if (appliedDnsServers !== dnsServerKey) {
+      // MongoDB-এর প্রথম SRV lookup শুরু হওয়ার আগেই ঐচ্ছিক resolver বসাই।
+      setServers(dnsServers);
+      appliedDnsServers = dnsServerKey;
+    }
+  }
+
+  return {
+    uri: result.data.MONGODB_URI,
+    databaseName: result.data.MONGODB_DB_NAME,
+  };
+}

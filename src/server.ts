@@ -4,7 +4,6 @@ import app from "./index.js";
 
 const port = Number(process.env.PORT ?? "5000");
 
-// ভুল PORT দিয়ে সার্ভার চালু হলে বিভ্রান্তিকর সফল বার্তা এড়াই।
 if (!Number.isInteger(port) || port < 1 || port > 65535) {
   process.stderr.write("Invalid PORT: expected an integer from 1 to 65535.\n");
   process.exitCode = 1;

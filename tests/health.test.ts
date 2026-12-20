@@ -8,7 +8,6 @@ test("GET /api/health returns the expected response", async (context) => {
   const server = app.listen(0, "127.0.0.1");
   await once(server, "listening");
 
-  // পরীক্ষা শেষ হলে অনুরোধ ব্যর্থ হলেও অস্থায়ী সার্ভার বন্ধ করি।
   context.after(async () => {
     await new Promise<void>((resolve, reject) => {
       server.close((error) => (error ? reject(error) : resolve()));
