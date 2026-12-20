@@ -1,0 +1,25 @@
+# Dependencies
+node_modules/
+
+# Compiled output and coverage
+dist/
+build/
+coverage/
+
+# Local environment files
+.env*
+!.env.example
+
+# npm logs
+npm-debug.log*
+
+# TypeScript build cache
+*.tsbuildinfo
+
+# Vercel local settings
+.vercel/
+
+# OS generated files
+.DS_Store
+Thumbs.db
+Desktop.ini
