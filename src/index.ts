@@ -5,6 +5,9 @@ import { toNodeHandler } from "better-auth/node";
 import { getAuth } from "./lib/auth.js";
 import { getAuthConfig } from "./config/env.js";
 
+import userRoutes from "./routes/user.routes.js";
+import { errorHandler } from "./middleware/error.middleware.js";
+
 const app = express();
 
 // Express server information গোপন রাখা
@@ -56,5 +59,19 @@ app.get("/api/health", (_request, response) => {
     status: "ok",
   });
 });
+// Protected User API Routes
+app.use("/api/users", userRoutes);
+
+// অজানা API endpoint handling
+app.use((_request, response) => {
+  response.status(404).json({
+    success: false,
+    message: "API endpoint not found.",
+  });
+});
+
+// Global error handler সবশেষে থাকবে
+app.use(errorHandler);
+
 
 export default app;
