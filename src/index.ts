@@ -7,6 +7,7 @@ import { getAuthConfig } from "./config/env.js";
 
 import userRoutes from "./routes/user.routes.js";
 import adminRoutes from "./routes/admin.routes.js";
+import doctorRoutes from "./routes/doctor.routes.js";
 import { errorHandler } from "./middleware/error.middleware.js";
 
 const app = express();
@@ -63,6 +64,7 @@ app.get("/api/health", (_request, response) => {
 // Protected User API Routes
 app.use("/api/users", userRoutes);
 app.use("/api/admin", adminRoutes);
+app.use("/api/doctors", doctorRoutes);
 
 // অজানা API endpoint handling
 app.use((_request, response) => {

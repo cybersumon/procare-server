@@ -3,6 +3,16 @@ import { ObjectId } from "mongodb";
 import { z } from "zod";
 
 import { getMongoConnection } from "../config/database.js";
+import {
+  adminApplicationQuerySchema,
+  canToggleBadge,
+  canTransitionVerificationStatus,
+  DOCTOR_COLLECTION,
+  doctorBadgeSchema,
+  doctorReviewSchema,
+  ensureDoctorIndexes,
+  escapeRegex,
+} from "../lib/doctor-verification.js";
 import { requireAuth } from "../middleware/auth.middleware.js";
 import { requireRole } from "../middleware/role.middleware.js";
 
@@ -98,6 +108,158 @@ router.patch("/users/:id/status", async (request, response, next) => {
       });
     } finally { await session.endSession(); }
     response.json({ success: true, status: parsed.data.status });
+  } catch (error) { next(error); }
+});
+
+router.get("/doctor-applications", async (request, response, next) => {
+  try {
+    const parsed = adminApplicationQuerySchema.safeParse(request.query);
+    if (!parsed.success) { response.status(400).json({ success: false, message: "Invalid query." }); return; }
+    const { page, limit, status, search } = parsed.data;
+    const filter: Record<string, unknown> = {};
+    if (status) filter.verificationStatus = status;
+    if (search) {
+      const safeSearch = escapeRegex(search);
+      filter.$or = [
+        { name: { $regex: safeSearch, $options: "i" } },
+        { specialty: { $regex: safeSearch, $options: "i" } },
+        { clinic: { $regex: safeSearch, $options: "i" } },
+        { city: { $regex: safeSearch, $options: "i" } },
+        { registrationNumber: { $regex: safeSearch, $options: "i" } },
+      ];
+    }
+    const { db } = await getMongoConnection();
+    await ensureDoctorIndexes(db);
+    const doctors = db.collection(DOCTOR_COLLECTION);
+    const [items, total] = await Promise.all([
+      doctors.find(filter).sort({ _id: -1 }).skip((page - 1) * limit).limit(limit).toArray(),
+      doctors.countDocuments(filter),
+    ]);
+    response.json({
+      success: true,
+      data: items.map(({ _id, userId, reviewedBy, ...fields }) => ({
+        id: String(_id),
+        userId: String(userId),
+        reviewedBy: reviewedBy ? String(reviewedBy) : null,
+        ...fields,
+      })),
+      total,
+      page,
+      limit,
+    });
+  } catch (error) { next(error); }
+});
+
+router.get("/doctor-applications/:id", async (request, response, next) => {
+  try {
+    const id = request.params.id;
+    if (typeof id !== "string" || !ObjectId.isValid(id)) { response.status(400).json({ success: false, message: "Invalid application ID." }); return; }
+    const { db } = await getMongoConnection();
+    await ensureDoctorIndexes(db);
+    const application = await db.collection(DOCTOR_COLLECTION).findOne({ _id: new ObjectId(id) });
+    if (!application) { response.status(404).json({ success: false, message: "Doctor application not found." }); return; }
+    const { _id, userId, reviewedBy, ...fields } = application;
+    response.json({
+      success: true,
+      data: { id: String(_id), userId: String(userId), reviewedBy: reviewedBy ? String(reviewedBy) : null, ...fields },
+    });
+  } catch (error) { next(error); }
+});
+
+router.patch("/doctor-applications/:id/review", async (request, response, next) => {
+  try {
+    const id = request.params.id;
+    const parsed = doctorReviewSchema.safeParse(request.body);
+    if (typeof id !== "string" || !ObjectId.isValid(id) || !parsed.success) {
+      response.status(400).json({ success: false, message: "Invalid review request." });
+      return;
+    }
+
+    const adminId = request.authUser?.id;
+    if (!adminId || !ObjectId.isValid(adminId)) {
+      response.status(401).json({ success: false, message: "Authentication required." });
+      return;
+    }
+
+    const applicationId = new ObjectId(id);
+    const { client, db } = await getMongoConnection();
+    await ensureDoctorIndexes(db);
+    const doctors = db.collection(DOCTOR_COLLECTION);
+    const target = await doctors.findOne(
+      { _id: applicationId },
+      { projection: { userId: 1, verificationStatus: 1 } },
+    );
+
+    if (!target) { response.status(404).json({ success: false, message: "Doctor application not found." }); return; }
+    if (!canTransitionVerificationStatus(target.verificationStatus, parsed.data.action)) {
+      response.status(409).json({ success: false, message: "Only pending applications can be reviewed." });
+      return;
+    }
+
+    const now = new Date();
+    const nextStatus = parsed.data.action === "approve" ? "approved" : "rejected";
+    const session = client.startSession();
+    try {
+      await session.withTransaction(async () => {
+        const appResult = await doctors.updateOne(
+          { _id: applicationId, verificationStatus: "pending" },
+          {
+            $set: {
+              verificationStatus: nextStatus,
+              verifiedBadge: parsed.data.action === "approve",
+              rejectionReason: parsed.data.action === "reject" ? parsed.data.rejectionReason ?? null : null,
+              reviewedBy: new ObjectId(adminId),
+              reviewedAt: now,
+              updatedAt: now,
+            },
+          },
+          { session },
+        );
+        if (appResult.matchedCount !== 1) throw new Error("Verification status conflict.");
+
+        if (parsed.data.action === "approve" && target.userId instanceof ObjectId) {
+          // অনুমোদিত সাধারণ user-কে doctor role দিই; admin বা operator role অক্ষত থাকে।
+          await db.collection("user").updateOne(
+            { _id: target.userId, role: "user" },
+            { $set: { role: "doctor", updatedAt: now } },
+            { session },
+          );
+        }
+      });
+    } finally {
+      await session.endSession();
+    }
+
+    response.json({ success: true, verificationStatus: nextStatus, verifiedBadge: parsed.data.action === "approve" });
+  } catch (error) { next(error); }
+});
+
+router.patch("/doctors/:id/badge", async (request, response, next) => {
+  try {
+    const id = request.params.id;
+    const parsed = doctorBadgeSchema.safeParse(request.body);
+    if (typeof id !== "string" || !ObjectId.isValid(id) || !parsed.success) {
+      response.status(400).json({ success: false, message: "Invalid badge request." });
+      return;
+    }
+
+    const doctorId = new ObjectId(id);
+    const { db } = await getMongoConnection();
+    await ensureDoctorIndexes(db);
+    const doctors = db.collection(DOCTOR_COLLECTION);
+    const target = await doctors.findOne({ _id: doctorId }, { projection: { verificationStatus: 1 } });
+    if (!target) { response.status(404).json({ success: false, message: "Doctor profile not found." }); return; }
+    if (!canToggleBadge(target.verificationStatus)) {
+      response.status(409).json({ success: false, message: "Only approved doctors can have a verified badge." });
+      return;
+    }
+
+    await doctors.updateOne(
+      { _id: doctorId, verificationStatus: "approved" },
+      { $set: { verifiedBadge: parsed.data.verifiedBadge, updatedAt: new Date() } },
+    );
+
+    response.json({ success: true, verifiedBadge: parsed.data.verifiedBadge });
   } catch (error) { next(error); }
 });
 
