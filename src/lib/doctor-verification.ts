@@ -78,6 +78,7 @@ export const publicDoctorQuerySchema = z
   .object({
     page: z.coerce.number().int().min(1).default(1),
     limit: z.coerce.number().int().min(1).max(50).default(12),
+    name: z.string().trim().max(100).optional(),
     search: z.string().trim().max(100).optional(),
     specialty: z.string().trim().max(80).optional(),
     department: z.string().trim().max(80).optional(),
@@ -130,15 +131,6 @@ export function buildPublicDoctorMatch(query: z.infer<typeof publicDoctorQuerySc
     verifiedBadge: true,
   };
 
-  const specialtyFilter = query.specialty || query.department;
-  const cityFilter = query.city || query.location;
-
-  if (specialtyFilter) {
-    match.specialty = { $regex: `^${escapeRegex(specialtyFilter)}$`, $options: "i" };
-  }
-  if (cityFilter) {
-    match.city = { $regex: `^${escapeRegex(cityFilter)}$`, $options: "i" };
-  }
   if (query.minFee !== undefined || query.maxFee !== undefined) {
     const feeFilter: Record<string, number> = {};
     if (query.minFee !== undefined) feeFilter.$gte = query.minFee;
@@ -147,6 +139,25 @@ export function buildPublicDoctorMatch(query: z.infer<typeof publicDoctorQuerySc
   }
 
   const andClauses: Record<string, unknown>[] = [];
+  if (query.name) {
+    andClauses.push({ name: { $regex: escapeRegex(query.name), $options: "i" } });
+  }
+  if (query.specialty) {
+    andClauses.push({
+      specialty: { $regex: `^${escapeRegex(query.specialty)}$`, $options: "i" },
+    });
+  }
+  if (query.department) {
+    andClauses.push({
+      specialty: { $regex: `^${escapeRegex(query.department)}$`, $options: "i" },
+    });
+  }
+  if (query.city) {
+    andClauses.push({ city: { $regex: `^${escapeRegex(query.city)}$`, $options: "i" } });
+  }
+  if (query.location) {
+    andClauses.push({ city: { $regex: `^${escapeRegex(query.location)}$`, $options: "i" } });
+  }
   if (query.condition) {
     const safeCondition = escapeRegex(query.condition);
     andClauses.push({
@@ -171,9 +182,7 @@ export function buildPublicDoctorMatch(query: z.infer<typeof publicDoctorQuerySc
       ],
     });
   }
-  if (andClauses.length === 1) {
-    Object.assign(match, andClauses[0]);
-  } else if (andClauses.length > 1) {
+  if (andClauses.length > 0) {
     match.$and = andClauses;
   }
 
@@ -250,6 +259,32 @@ export function publicDoctorReviewStatsStages(): Document[] {
     },
     { $project: { _publicReviews: 0 } },
   ];
+}
+
+export function buildPublicDoctorPipelines(
+  query: z.infer<typeof publicDoctorQuerySchema>,
+): { data: Document[]; count: Document[] } {
+  const basePipeline: Document[] = [
+    { $match: buildPublicDoctorMatch(query) },
+    ...publicDoctorAccountEligibilityStages(),
+  ];
+
+  return {
+    data: [
+      ...basePipeline,
+      ...publicDoctorReviewStatsStages(),
+      { $sort: getPublicDoctorSort(query.sort) },
+      { $skip: (query.page - 1) * query.limit },
+      { $limit: query.limit },
+      { $project: publicDoctorProjection },
+    ],
+    count: [...basePipeline, { $count: "total" }],
+  };
+}
+
+export function getPublicDoctorTotal(countResult: readonly Document[]): number {
+  const total = countResult[0]?.total;
+  return typeof total === "number" ? total : 0;
 }
 
 let indexesPromise: Promise<void> | undefined;

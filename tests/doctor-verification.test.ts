@@ -4,6 +4,7 @@ import { test } from "node:test";
 
 import app from "../src/index.js";
 import {
+  buildPublicDoctorPipelines,
   buildPublicDoctorMatch,
   canSubmitApplication,
   canToggleBadge,
@@ -12,6 +13,9 @@ import {
   doctorBadgeSchema,
   doctorProfileUpdateSchema,
   doctorReviewSchema,
+  getPublicDoctorSort,
+  getPublicDoctorTotal,
+  publicDoctorAccountEligibilityStages,
   publicDoctorProjection,
   publicDoctorQuerySchema,
 } from "../src/lib/doctor-verification.js";
@@ -75,12 +79,105 @@ test("doctor verification transitions and eligibility policies", () => {
   const match = buildPublicDoctorMatch(query);
   assert.equal(match.verificationStatus, "approved");
   assert.equal(match.verifiedBadge, true);
-  assert.ok(match.specialty);
-  assert.ok(match.city);
-  assert.ok(match.$or);
+  const clauses = match.$and as Record<string, unknown>[];
+  assert.ok(clauses.some((clause) => "specialty" in clause));
+  assert.ok(clauses.some((clause) => "city" in clause));
+  assert.ok(clauses.some((clause) => "$or" in clause));
   assert.equal(publicDoctorQuerySchema.safeParse({ minFee: "2000", maxFee: "500" }).success, false);
   assert.equal("credentialDocument" in publicDoctorProjection, false);
   assert.equal("rejectionReason" in publicDoctorProjection, false);
+});
+
+test("doctor discovery ANDs all filters, escapes user text, and shares page/count criteria", () => {
+  const parsed = publicDoctorQuerySchema.safeParse({
+    name: "Dr. A.*",
+    search: "heart+",
+    specialty: "Cardiology",
+    department: "Pediatrics",
+    city: "Dhaka",
+    location: "Chattogram",
+    condition: "C++",
+    minFee: "500",
+    maxFee: "1500",
+    sort: "fee_asc",
+    page: "2",
+    limit: "6",
+  });
+  assert.equal(parsed.success, true);
+  if (!parsed.success) return;
+
+  const match = buildPublicDoctorMatch(parsed.data);
+  assert.equal(match.verificationStatus, "approved");
+  assert.equal(match.verifiedBadge, true);
+  assert.deepEqual(match.consultationFee, { $gte: 500, $lte: 1500 });
+  const clauses = match.$and as Record<string, unknown>[];
+  assert.equal(clauses.length, 7);
+  assert.deepEqual(clauses[0], { name: { $regex: "Dr\\. A\\.\\*", $options: "i" } });
+  assert.deepEqual(clauses[1], { specialty: { $regex: "^Cardiology$", $options: "i" } });
+  assert.deepEqual(clauses[2], { specialty: { $regex: "^Pediatrics$", $options: "i" } });
+  assert.deepEqual(clauses[3], { city: { $regex: "^Dhaka$", $options: "i" } });
+  assert.deepEqual(clauses[4], { city: { $regex: "^Chattogram$", $options: "i" } });
+  assert.deepEqual(clauses[5], {
+    $or: [
+      { conditionsTreated: { $regex: "C\\+\\+", $options: "i" } },
+      { specialty: { $regex: "C\\+\\+", $options: "i" } },
+      { bio: { $regex: "C\\+\\+", $options: "i" } },
+      { qualifications: { $regex: "C\\+\\+", $options: "i" } },
+    ],
+  });
+  assert.deepEqual(clauses[6], {
+    $or: [
+      { name: { $regex: "heart\\+", $options: "i" } },
+      { specialty: { $regex: "heart\\+", $options: "i" } },
+      { clinic: { $regex: "heart\\+", $options: "i" } },
+      { city: { $regex: "heart\\+", $options: "i" } },
+      { qualifications: { $regex: "heart\\+", $options: "i" } },
+      { conditionsTreated: { $regex: "heart\\+", $options: "i" } },
+    ],
+  });
+
+  const pipelines = buildPublicDoctorPipelines(parsed.data);
+  assert.deepEqual(pipelines.data.slice(0, 2), pipelines.count.slice(0, 2));
+  assert.deepEqual(pipelines.data.find((stage) => "$sort" in stage), {
+    $sort: { consultationFee: 1, _id: -1 },
+  });
+  assert.deepEqual(pipelines.data.find((stage) => "$skip" in stage), { $skip: 6 });
+  assert.deepEqual(pipelines.data.find((stage) => "$limit" in stage), { $limit: 6 });
+  assert.deepEqual(pipelines.count[pipelines.count.length - 1], { $count: "total" });
+});
+
+test("doctor discovery validates pagination, allowlists sorting, filters ineligible doctors, and handles empty totals", () => {
+  assert.deepEqual(publicDoctorQuerySchema.parse({}), {
+    page: 1,
+    limit: 12,
+    sort: "newest",
+  });
+  assert.equal(publicDoctorQuerySchema.safeParse({ page: "0" }).success, false);
+  assert.equal(publicDoctorQuerySchema.safeParse({ limit: "51" }).success, false);
+  assert.equal(publicDoctorQuerySchema.safeParse({ sort: "$where" }).success, false);
+  assert.equal(publicDoctorQuerySchema.safeParse({ name: { $ne: "" } }).success, false);
+
+  assert.deepEqual(getPublicDoctorSort("rating_desc"), {
+    averageRating: -1,
+    reviewCount: -1,
+    _id: -1,
+  });
+  assert.deepEqual(getPublicDoctorSort("fee_desc"), {
+    consultationFee: -1,
+    _id: -1,
+  });
+
+  const eligibilityStages = publicDoctorAccountEligibilityStages();
+  assert.deepEqual(eligibilityStages[2]?.$match, {
+    "account.role": { $in: ["doctor", "operator"] },
+    $or: [
+      { "account.accountStatus": "active" },
+      { "account.accountStatus": { $exists: false } },
+    ],
+  });
+  assert.equal(getPublicDoctorTotal([]), 0);
+  assert.equal(getPublicDoctorTotal([{ total: 0 }]), 0);
+  assert.equal(getPublicDoctorTotal([{ total: 4 }]), 4);
 });
 
 test("protected doctor and admin verification endpoints require authentication", async (context) => {

@@ -3,13 +3,13 @@ import { ObjectId } from "mongodb";
 
 import { getMongoConnection } from "../config/database.js";
 import {
-  buildPublicDoctorMatch,
+  buildPublicDoctorPipelines,
   canSubmitApplication,
   DOCTOR_COLLECTION,
   doctorApplicationSchema,
   doctorProfileUpdateSchema,
   ensureDoctorIndexes,
-  getPublicDoctorSort,
+  getPublicDoctorTotal,
   publicDoctorAccountEligibilityStages,
   publicDoctorProjection,
   publicDoctorQuerySchema,
@@ -42,35 +42,18 @@ router.get("/", async (request, response, next) => {
       return;
     }
 
-    const { page, limit, sort } = parsed.data;
+    const { page, limit } = parsed.data;
     const { db } = await getMongoConnection();
     await Promise.all([ensureDoctorIndexes(db), ensureReviewIndexes(db)]);
 
-    const match = buildPublicDoctorMatch(parsed.data);
-    const basePipeline = [
-      { $match: match },
-      ...publicDoctorAccountEligibilityStages(),
-    ];
+    const pipelines = buildPublicDoctorPipelines(parsed.data);
 
     const [items, countResult] = await Promise.all([
-      db
-        .collection(DOCTOR_COLLECTION)
-        .aggregate([
-          ...basePipeline,
-          ...publicDoctorReviewStatsStages(),
-          { $sort: getPublicDoctorSort(sort) },
-          { $skip: (page - 1) * limit },
-          { $limit: limit },
-          { $project: publicDoctorProjection },
-        ])
-        .toArray(),
-      db
-        .collection(DOCTOR_COLLECTION)
-        .aggregate([...basePipeline, { $count: "total" }])
-        .toArray(),
+      db.collection(DOCTOR_COLLECTION).aggregate(pipelines.data).toArray(),
+      db.collection(DOCTOR_COLLECTION).aggregate(pipelines.count).toArray(),
     ]);
 
-    const total = typeof countResult[0]?.total === "number" ? countResult[0].total : 0;
+    const total = getPublicDoctorTotal(countResult);
     response.json({ success: true, data: items, total, page, limit });
   } catch (error) {
     next(error);
