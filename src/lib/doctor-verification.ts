@@ -20,8 +20,30 @@ export const doctorApplicationSchema = z
       })
       .strict(),
     avatarUrl: z.string().trim().url().max(500).optional(),
+    bio: z.string().trim().max(1000).optional(),
+    experienceYears: z.coerce.number().int().min(0).max(70).optional(),
+    languages: z.array(z.string().trim().min(1).max(40)).max(10).optional(),
+    conditionsTreated: z.array(z.string().trim().min(1).max(60)).max(20).optional(),
   })
   .strict();
+
+// Approved ডাক্তার কেবল প্রোফাইলের নিরাপদ তথ্য হালনাগাদ করতে পারবেন; verification/role/credential বদলানো যাবে না।
+export const doctorProfileUpdateSchema = z
+  .object({
+    clinic: z.string().trim().min(2).max(120).optional(),
+    city: z.string().trim().min(2).max(80).optional(),
+    qualifications: z.string().trim().min(2).max(200).optional(),
+    consultationFee: z.coerce.number().int().min(100).max(100_000).optional(),
+    bio: z.string().trim().max(1000).optional(),
+    experienceYears: z.coerce.number().int().min(0).max(70).optional(),
+    languages: z.array(z.string().trim().min(1).max(40)).max(10).optional(),
+    conditionsTreated: z.array(z.string().trim().min(1).max(60)).max(20).optional(),
+    avatarUrl: z.string().trim().url().max(500).optional(),
+  })
+  .strict()
+  .refine((data) => Object.keys(data).length > 0, {
+    message: "At least one profile field is required.",
+  });
 
 export const adminApplicationQuerySchema = z.object({
   page: z.coerce.number().int().min(1).default(1),
@@ -50,16 +72,24 @@ export const doctorBadgeSchema = z
   })
   .strict();
 
-export const publicDoctorQuerySchema = z.object({
-  page: z.coerce.number().int().min(1).default(1),
-  limit: z.coerce.number().int().min(1).max(50).default(12),
-  search: z.string().trim().max(100).optional(),
-  specialty: z.string().trim().max(80).optional(),
-  city: z.string().trim().max(80).optional(),
-  minFee: z.coerce.number().int().min(0).optional(),
-  maxFee: z.coerce.number().int().min(0).optional(),
-  sort: z.enum(["newest", "fee_asc", "fee_desc"]).default("newest"),
-});
+export const publicDoctorQuerySchema = z
+  .object({
+    page: z.coerce.number().int().min(1).default(1),
+    limit: z.coerce.number().int().min(1).max(50).default(12),
+    search: z.string().trim().max(100).optional(),
+    specialty: z.string().trim().max(80).optional(),
+    department: z.string().trim().max(80).optional(),
+    city: z.string().trim().max(80).optional(),
+    location: z.string().trim().max(80).optional(),
+    condition: z.string().trim().max(80).optional(),
+    minFee: z.coerce.number().int().min(0).optional(),
+    maxFee: z.coerce.number().int().min(0).optional(),
+    sort: z.enum(["newest", "fee_asc", "fee_desc", "rating_desc"]).default("newest"),
+  })
+  .refine(
+    (data) => data.minFee === undefined || data.maxFee === undefined || data.minFee <= data.maxFee,
+    { message: "minFee cannot exceed maxFee.", path: ["minFee"] },
+  );
 
 // Pending বা approved আবেদন থাকলে নতুন করে duplicate আবেদন জমা দেওয়া যাবে না।
 export function canSubmitApplication(existingStatus?: string): boolean {
@@ -89,11 +119,14 @@ export function buildPublicDoctorMatch(query: z.infer<typeof publicDoctorQuerySc
     verifiedBadge: true,
   };
 
-  if (query.specialty) {
-    match.specialty = { $regex: `^${escapeRegex(query.specialty)}$`, $options: "i" };
+  const specialtyFilter = query.specialty || query.department;
+  const cityFilter = query.city || query.location;
+
+  if (specialtyFilter) {
+    match.specialty = { $regex: `^${escapeRegex(specialtyFilter)}$`, $options: "i" };
   }
-  if (query.city) {
-    match.city = { $regex: `^${escapeRegex(query.city)}$`, $options: "i" };
+  if (cityFilter) {
+    match.city = { $regex: `^${escapeRegex(cityFilter)}$`, $options: "i" };
   }
   if (query.minFee !== undefined || query.maxFee !== undefined) {
     const feeFilter: Record<string, number> = {};
@@ -101,14 +134,36 @@ export function buildPublicDoctorMatch(query: z.infer<typeof publicDoctorQuerySc
     if (query.maxFee !== undefined) feeFilter.$lte = query.maxFee;
     match.consultationFee = feeFilter;
   }
+
+  const andClauses: Record<string, unknown>[] = [];
+  if (query.condition) {
+    const safeCondition = escapeRegex(query.condition);
+    andClauses.push({
+      $or: [
+        { conditionsTreated: { $regex: safeCondition, $options: "i" } },
+        { specialty: { $regex: safeCondition, $options: "i" } },
+        { bio: { $regex: safeCondition, $options: "i" } },
+        { qualifications: { $regex: safeCondition, $options: "i" } },
+      ],
+    });
+  }
   if (query.search) {
     const safeSearch = escapeRegex(query.search);
-    match.$or = [
-      { name: { $regex: safeSearch, $options: "i" } },
-      { specialty: { $regex: safeSearch, $options: "i" } },
-      { clinic: { $regex: safeSearch, $options: "i" } },
-      { city: { $regex: safeSearch, $options: "i" } },
-    ];
+    andClauses.push({
+      $or: [
+        { name: { $regex: safeSearch, $options: "i" } },
+        { specialty: { $regex: safeSearch, $options: "i" } },
+        { clinic: { $regex: safeSearch, $options: "i" } },
+        { city: { $regex: safeSearch, $options: "i" } },
+        { qualifications: { $regex: safeSearch, $options: "i" } },
+        { conditionsTreated: { $regex: safeSearch, $options: "i" } },
+      ],
+    });
+  }
+  if (andClauses.length === 1) {
+    Object.assign(match, andClauses[0]);
+  } else if (andClauses.length > 1) {
+    match.$and = andClauses;
   }
 
   return match;
@@ -125,6 +180,12 @@ export const publicDoctorProjection = {
   qualifications: 1,
   consultationFee: 1,
   avatarUrl: 1,
+  bio: 1,
+  experienceYears: 1,
+  languages: 1,
+  conditionsTreated: 1,
+  averageRating: { $ifNull: ["$averageRating", 0] },
+  reviewCount: { $ifNull: ["$reviewCount", 0] },
   verifiedBadge: 1,
   createdAt: 1,
   updatedAt: 1,
@@ -137,7 +198,9 @@ export function ensureDoctorIndexes(db: Db): Promise<void> {
     db.collection(DOCTOR_COLLECTION).createIndex({ userId: 1 }, { unique: true }),
     db.collection(DOCTOR_COLLECTION).createIndex({ registrationNumber: 1 }, { unique: true }),
     db.collection(DOCTOR_COLLECTION).createIndex({ verificationStatus: 1, verifiedBadge: 1, _id: -1 }),
+    db.collection(DOCTOR_COLLECTION).createIndex({ verificationStatus: 1, verifiedBadge: 1, averageRating: -1, _id: -1 }),
     db.collection(DOCTOR_COLLECTION).createIndex({ specialty: 1, city: 1, consultationFee: 1 }),
+    db.collection(DOCTOR_COLLECTION).createIndex({ conditionsTreated: 1 }),
   ])
     .then(() => undefined)
     .catch((error: unknown) => {

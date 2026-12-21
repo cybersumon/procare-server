@@ -7,6 +7,7 @@ import {
   canSubmitApplication,
   DOCTOR_COLLECTION,
   doctorApplicationSchema,
+  doctorProfileUpdateSchema,
   ensureDoctorIndexes,
   publicDoctorProjection,
   publicDoctorQuerySchema,
@@ -16,9 +17,10 @@ import { requireRole } from "../middleware/role.middleware.js";
 
 const router = Router();
 
-function getPublicSort(sort: "newest" | "fee_asc" | "fee_desc"): Record<string, 1 | -1> {
+function getPublicSort(sort: "newest" | "fee_asc" | "fee_desc" | "rating_desc"): Record<string, 1 | -1> {
   if (sort === "fee_asc") return { consultationFee: 1, _id: -1 };
   if (sort === "fee_desc") return { consultationFee: -1, _id: -1 };
+  if (sort === "rating_desc") return { averageRating: -1, reviewCount: -1, _id: -1 };
   return { _id: -1 };
 }
 
@@ -226,6 +228,10 @@ router.post(
         consultationFee: parsed.data.consultationFee,
         credentialDocument: parsed.data.credentialDocument,
         ...(parsed.data.avatarUrl ? { avatarUrl: parsed.data.avatarUrl } : {}),
+        ...(parsed.data.bio !== undefined ? { bio: parsed.data.bio } : {}),
+        ...(parsed.data.experienceYears !== undefined ? { experienceYears: parsed.data.experienceYears } : {}),
+        ...(parsed.data.languages !== undefined ? { languages: parsed.data.languages } : {}),
+        ...(parsed.data.conditionsTreated !== undefined ? { conditionsTreated: parsed.data.conditionsTreated } : {}),
         verificationStatus: "pending" as const,
         verifiedBadge: false,
         rejectionReason: null,
@@ -273,6 +279,75 @@ router.post(
         });
         return;
       }
+      next(error);
+    }
+  },
+);
+
+// Approved ডাক্তার কেবল নিজের প্রোফাইলের নির্ধারিত তথ্য হালনাগাদ করতে পারবেন।
+router.patch(
+  "/me/profile",
+  requireAuth,
+  requireRole("doctor", "operator"),
+  async (request, response, next) => {
+    try {
+      const parsed = doctorProfileUpdateSchema.safeParse(request.body);
+      if (!parsed.success) {
+        response.status(400).json({ success: false, message: "Invalid profile update payload." });
+        return;
+      }
+
+      const authUser = request.authUser;
+      if (!authUser || !ObjectId.isValid(authUser.id)) {
+        response.status(401).json({ success: false, message: "Authentication required." });
+        return;
+      }
+
+      const userObjectId = new ObjectId(authUser.id);
+      const { db } = await getMongoConnection();
+      await ensureDoctorIndexes(db);
+
+      const doctors = db.collection(DOCTOR_COLLECTION);
+      const existing = await doctors.findOne(
+        { userId: userObjectId },
+        { projection: { verificationStatus: 1 } },
+      );
+
+      if (!existing) {
+        response.status(404).json({ success: false, message: "Doctor profile not found." });
+        return;
+      }
+
+      if (existing.verificationStatus !== "approved") {
+        response.status(403).json({
+          success: false,
+          message: "Only approved doctors can update their public profile.",
+        });
+        return;
+      }
+
+      const updated = await doctors.findOneAndUpdate(
+        { userId: userObjectId, verificationStatus: "approved" },
+        { $set: { ...parsed.data, updatedAt: new Date() } },
+        { returnDocument: "after" },
+      );
+
+      if (!updated) {
+        response.status(409).json({ success: false, message: "Doctor profile update conflict." });
+        return;
+      }
+
+      const { _id, userId: ownerId, reviewedBy, ...fields } = updated;
+      response.json({
+        success: true,
+        data: {
+          id: String(_id),
+          userId: String(ownerId),
+          reviewedBy: reviewedBy ? String(reviewedBy) : null,
+          ...fields,
+        },
+      });
+    } catch (error) {
       next(error);
     }
   },

@@ -10,6 +10,7 @@ import {
   canTransitionVerificationStatus,
   doctorApplicationSchema,
   doctorBadgeSchema,
+  doctorProfileUpdateSchema,
   doctorReviewSchema,
   publicDoctorProjection,
   publicDoctorQuerySchema,
@@ -38,6 +39,14 @@ test("doctor application and review schemas enforce strict validation", () => {
   assert.equal(doctorReviewSchema.safeParse({ action: "reject" }).success, false);
   assert.equal(doctorReviewSchema.safeParse({ action: "reject", rejectionReason: "Incomplete document" }).success, true);
   assert.equal(doctorBadgeSchema.safeParse({ verifiedBadge: true }).success, true);
+
+  assert.equal(doctorProfileUpdateSchema.safeParse({ bio: "Cardiology specialist", consultationFee: 1400 }).success, true);
+  assert.equal(doctorProfileUpdateSchema.safeParse({}).success, false);
+  assert.equal(doctorProfileUpdateSchema.safeParse({ verificationStatus: "approved" }).success, false);
+  assert.equal(doctorProfileUpdateSchema.safeParse({ verifiedBadge: true }).success, false);
+  assert.equal(doctorProfileUpdateSchema.safeParse({ role: "admin" }).success, false);
+  assert.equal(doctorProfileUpdateSchema.safeParse({ registrationNumber: "BMDC-NEW" }).success, false);
+  assert.equal(doctorProfileUpdateSchema.safeParse({ specialty: "Neurology" }).success, false);
 });
 
 test("doctor verification transitions and eligibility policies", () => {
@@ -55,10 +64,21 @@ test("doctor verification transitions and eligibility policies", () => {
   assert.equal(canToggleBadge("pending"), false);
   assert.equal(canToggleBadge("rejected"), false);
 
-  const query = publicDoctorQuerySchema.parse({ specialty: "Cardiology", city: "Dhaka", minFee: "500", maxFee: "1500" });
+  const query = publicDoctorQuerySchema.parse({
+    department: "Cardiology",
+    location: "Dhaka",
+    condition: "Chest pain",
+    minFee: "500",
+    maxFee: "1500",
+    sort: "rating_desc",
+  });
   const match = buildPublicDoctorMatch(query);
   assert.equal(match.verificationStatus, "approved");
   assert.equal(match.verifiedBadge, true);
+  assert.ok(match.specialty);
+  assert.ok(match.city);
+  assert.ok(match.$or);
+  assert.equal(publicDoctorQuerySchema.safeParse({ minFee: "2000", maxFee: "500" }).success, false);
   assert.equal("credentialDocument" in publicDoctorProjection, false);
   assert.equal("rejectionReason" in publicDoctorProjection, false);
 });
@@ -77,6 +97,7 @@ test("protected doctor and admin verification endpoints require authentication",
 
   for (const [path, method] of [
     ["/api/doctors/me/application", "GET"],
+    ["/api/doctors/me/profile", "PATCH"],
     ["/api/doctors/apply", "POST"],
     ["/api/admin/doctor-applications", "GET"],
     ["/api/admin/doctor-applications/507f1f77bcf86cd799439011", "GET"],
