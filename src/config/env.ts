@@ -79,3 +79,22 @@ export function getAuthConfig() {
 
   return result.data;
 }
+
+const paymentConfigSchema = z.object({
+  SSLCOMMERZ_STORE_ID: z.string().trim().min(1),
+  SSLCOMMERZ_STORE_PASSWD: z.string().trim().min(1),
+  SSLCOMMERZ_BASE_URL: z.url().default("https://sandbox.sslcommerz.com"),
+  API_PUBLIC_URL: z.url().optional(),
+});
+
+export function getPaymentConfig() {
+  loadDotenv({ quiet: true });
+
+  const result = paymentConfigSchema.safeParse(process.env);
+  if (!result.success) {
+    const fields = [...new Set(result.error.issues.map((issue) => issue.path[0]))];
+    throw new Error(`Payment configuration missing or invalid: ${fields.join(", ")}`);
+  }
+
+  return result.data;
+}

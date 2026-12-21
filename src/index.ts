@@ -10,6 +10,8 @@ import adminRoutes from "./routes/admin.routes.js";
 import doctorRoutes from "./routes/doctor.routes.js";
 import slotRoutes from "./routes/slot.routes.js";
 import appointmentRoutes from "./routes/appointment.routes.js";
+import consultationRoutes from "./routes/consultation.routes.js";
+import paymentRoutes from "./routes/payment.routes.js";
 import { errorHandler } from "./middleware/error.middleware.js";
 
 const app = express();
@@ -52,8 +54,9 @@ app.all("/api/auth/*splat", async (request, response, next) => {
   }
 });
 
-// JSON Request Parser
+// JSON এবং SSLCommerz form-urlencoded Request Parser
 app.use(express.json());
+app.use(express.urlencoded({ extended: false }));
 
 // Health Check API
 app.get("/api/health", (_request, response) => {
@@ -69,6 +72,8 @@ app.use("/api/admin", adminRoutes);
 app.use("/api/doctors", doctorRoutes);
 app.use("/api/slots", slotRoutes);
 app.use("/api/appointments", appointmentRoutes);
+app.use("/api/consultations", consultationRoutes);
+app.use("/api/payments", paymentRoutes);
 
 // অজানা API endpoint handling
 app.use((_request, response) => {
