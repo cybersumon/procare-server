@@ -25,6 +25,33 @@ export const paymentListQuerySchema = z.object({
   limit: z.coerce.number().int().min(1).max(50).default(20),
 });
 
+const adminTransactionFields = [
+  "bookingReference",
+  "tranId",
+  "amount",
+  "currency",
+  "paymentStatus",
+  "gatewayStatus",
+  "reconciliationRequired",
+  "reconciliationNote",
+  "validatedAt",
+  "createdAt",
+  "updatedAt",
+] as const;
+
+export function serializeAdminTransaction(doc: Record<string, unknown>) {
+  const result: Record<string, unknown> = {
+    id: String(doc._id),
+    ...(doc.appointmentId !== undefined ? { appointmentId: String(doc.appointmentId) } : {}),
+    ...(doc.patientId !== undefined ? { patientId: String(doc.patientId) } : {}),
+    ...(doc.doctorId !== undefined ? { doctorId: String(doc.doctorId) } : {}),
+  };
+  for (const field of adminTransactionFields) {
+    if (Object.prototype.hasOwnProperty.call(doc, field)) result[field] = doc[field];
+  }
+  return result;
+}
+
 export function generateTranId(): string {
   return `PRC-TXN-${Date.now().toString(36).toUpperCase()}-${crypto.randomBytes(4).toString("hex").toUpperCase()}`;
 }

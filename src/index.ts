@@ -12,6 +12,7 @@ import slotRoutes from "./routes/slot.routes.js";
 import appointmentRoutes from "./routes/appointment.routes.js";
 import consultationRoutes from "./routes/consultation.routes.js";
 import paymentRoutes from "./routes/payment.routes.js";
+import analyticsRoutes from "./routes/analytics.routes.js";
 import { errorHandler } from "./middleware/error.middleware.js";
 
 const app = express();
@@ -74,6 +75,7 @@ app.use("/api/slots", slotRoutes);
 app.use("/api/appointments", appointmentRoutes);
 app.use("/api/consultations", consultationRoutes);
 app.use("/api/payments", paymentRoutes);
+app.use("/api/analytics", analyticsRoutes);
 
 // অজানা API endpoint handling
 app.use((_request, response) => {

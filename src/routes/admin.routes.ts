@@ -4,6 +4,19 @@ import { z } from "zod";
 
 import { getMongoConnection } from "../config/database.js";
 import {
+  buildAdminActiveAppointmentPipeline,
+  buildAdminTopSpecialtiesPipeline,
+  buildVerifiedRevenuePipeline,
+  normalizeAggregateCount,
+  normalizeVerifiedRevenue,
+} from "../lib/analytics.js";
+import {
+  APPOINTMENT_COLLECTION,
+  appointmentListQuerySchema,
+  ensureAppointmentIndexes,
+  serializeAdminAppointment,
+} from "../lib/appointments.js";
+import {
   adminApplicationQuerySchema,
   canToggleBadge,
   canTransitionVerificationStatus,
@@ -13,6 +26,21 @@ import {
   ensureDoctorIndexes,
   escapeRegex,
 } from "../lib/doctor-verification.js";
+import {
+  createDepartmentSchema,
+  DEPARTMENT_COLLECTION,
+  departmentListQuerySchema,
+  ensureDepartmentIndexes,
+  serializeDepartment,
+  type DepartmentDocument,
+  updateDepartmentSchema,
+} from "../lib/departments.js";
+import {
+  ensurePaymentIndexes,
+  paymentListQuerySchema,
+  PAYMENT_COLLECTION,
+  serializeAdminTransaction,
+} from "../lib/payments.js";
 import { requireAuth } from "../middleware/auth.middleware.js";
 import { requireRole } from "../middleware/role.middleware.js";
 
@@ -28,6 +56,9 @@ export const listQuerySchema = z.object({
 });
 
 export const statusSchema = z.object({ status: z.enum(["active", "suspended"]) }).strict();
+export const adminTransactionQuerySchema = paymentListQuerySchema.extend({
+  status: z.enum(["initiated", "paid", "failed", "cancelled", "expired", "review"]).optional(),
+});
 
 export function canChangeStatus(actorId: string, targetId: string, targetRole: unknown, status: "active" | "suspended"): boolean {
   return status !== "suspended" || (actorId !== targetId && targetRole !== "admin");
@@ -46,6 +77,224 @@ export function buildStatusUpdateDocument(status: "active" | "suspended", now = 
 }
 
 const publicFields = { name: 1, email: 1, role: 1, accountStatus: 1, emailVerified: 1, createdAt: 1, updatedAt: 1 };
+
+function isDuplicateKeyError(error: unknown): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    "code" in error &&
+    error.code === 11000
+  );
+}
+
+router.get("/analytics", async (_request, response, next) => {
+  try {
+    const now = new Date();
+    const { db } = await getMongoConnection();
+    await Promise.all([
+      ensureAppointmentIndexes(db),
+      ensureDoctorIndexes(db),
+      ensurePaymentIndexes(db),
+    ]);
+
+    const [revenueRows, userCountRows, activeAppointmentRows, topSpecialties] = await Promise.all([
+      db.collection(PAYMENT_COLLECTION).aggregate(buildVerifiedRevenuePipeline()).toArray(),
+      db.collection("user").aggregate([{ $count: "total" }]).toArray(),
+      db.collection(APPOINTMENT_COLLECTION).aggregate(buildAdminActiveAppointmentPipeline(now)).toArray(),
+      db.collection(APPOINTMENT_COLLECTION).aggregate(buildAdminTopSpecialtiesPipeline(now)).toArray(),
+    ]);
+    const revenue = normalizeVerifiedRevenue(revenueRows);
+
+    response
+      .set("Cache-Control", "private, no-store")
+      .json({
+        success: true,
+        data: {
+          revenue: revenue.revenue,
+          currency: "BDT",
+          paidAppointmentCount: revenue.paidAppointmentCount,
+          totalUsers: normalizeAggregateCount(userCountRows),
+          activeAppointments: normalizeAggregateCount(activeAppointmentRows),
+          topSpecialties,
+        },
+      });
+  } catch (error) {
+    next(error);
+  }
+});
+
+router.get("/appointments", async (request, response, next) => {
+  try {
+    const parsed = appointmentListQuerySchema.safeParse(request.query);
+    if (!parsed.success) {
+      response.status(400).json({ success: false, message: "Invalid appointment query." });
+      return;
+    }
+
+    const { page, limit, status } = parsed.data;
+    const filter: Record<string, unknown> = {};
+    if (status) filter.status = status;
+
+    const { db } = await getMongoConnection();
+    await ensureAppointmentIndexes(db);
+    const appointments = db.collection(APPOINTMENT_COLLECTION);
+    const [items, total] = await Promise.all([
+      appointments
+        .find(filter)
+        .sort({ startAt: -1, _id: -1 })
+        .skip((page - 1) * limit)
+        .limit(limit)
+        .toArray(),
+      appointments.countDocuments(filter),
+    ]);
+
+    response
+      .set("Cache-Control", "private, no-store")
+      .json({
+        success: true,
+        data: items.map((item) => serializeAdminAppointment(item)),
+        total,
+        page,
+        limit,
+      });
+  } catch (error) {
+    next(error);
+  }
+});
+
+router.get("/transactions", async (request, response, next) => {
+  try {
+    const parsed = adminTransactionQuerySchema.safeParse(request.query);
+    if (!parsed.success) {
+      response.status(400).json({ success: false, message: "Invalid transaction query." });
+      return;
+    }
+
+    const { page, limit, status } = parsed.data;
+    const filter: Record<string, unknown> = {};
+    if (status) filter.paymentStatus = status;
+
+    const { db } = await getMongoConnection();
+    await ensurePaymentIndexes(db);
+    const payments = db.collection(PAYMENT_COLLECTION);
+    const [items, total] = await Promise.all([
+      payments
+        .find(filter)
+        .sort({ _id: -1 })
+        .skip((page - 1) * limit)
+        .limit(limit)
+        .toArray(),
+      payments.countDocuments(filter),
+    ]);
+
+    response
+      .set("Cache-Control", "private, no-store")
+      .json({
+        success: true,
+        data: items.map((item) => serializeAdminTransaction(item)),
+        total,
+        page,
+        limit,
+      });
+  } catch (error) {
+    next(error);
+  }
+});
+
+router.get("/departments", async (request, response, next) => {
+  try {
+    const parsed = departmentListQuerySchema.safeParse(request.query);
+    if (!parsed.success) {
+      response.status(400).json({ success: false, message: "Invalid department query." });
+      return;
+    }
+
+    const { page, limit, active } = parsed.data;
+    const filter: Record<string, unknown> = {};
+    if (active !== undefined) filter.active = active;
+
+    const { db } = await getMongoConnection();
+    await ensureDepartmentIndexes(db);
+    const departments = db.collection<DepartmentDocument>(DEPARTMENT_COLLECTION);
+    const [items, total] = await Promise.all([
+      departments
+        .find(filter)
+        .sort({ specialty: 1, _id: 1 })
+        .skip((page - 1) * limit)
+        .limit(limit)
+        .toArray(),
+      departments.countDocuments(filter),
+    ]);
+
+    response
+      .set("Cache-Control", "private, no-store")
+      .json({ success: true, data: items.map(serializeDepartment), total, page, limit });
+  } catch (error) {
+    next(error);
+  }
+});
+
+router.post("/departments", async (request, response, next) => {
+  try {
+    const parsed = createDepartmentSchema.safeParse(request.body);
+    if (!parsed.success) {
+      response.status(400).json({ success: false, message: "Invalid department payload." });
+      return;
+    }
+
+    const { db } = await getMongoConnection();
+    await ensureDepartmentIndexes(db);
+    const now = new Date();
+    const department = {
+      _id: new ObjectId(),
+      ...parsed.data,
+      createdAt: now,
+      updatedAt: now,
+    };
+    await db.collection<DepartmentDocument>(DEPARTMENT_COLLECTION).insertOne(department);
+    response.status(201).json({
+      success: true,
+      data: serializeDepartment(department),
+    });
+  } catch (error) {
+    if (isDuplicateKeyError(error)) {
+      response.status(409).json({ success: false, message: "A department with this specialty already exists." });
+      return;
+    }
+    next(error);
+  }
+});
+
+router.patch("/departments/:id", async (request, response, next) => {
+  try {
+    const id = request.params.id;
+    const parsed = updateDepartmentSchema.safeParse(request.body);
+    if (typeof id !== "string" || !ObjectId.isValid(id) || !parsed.success) {
+      response.status(400).json({ success: false, message: "Invalid department update." });
+      return;
+    }
+
+    const { db } = await getMongoConnection();
+    await ensureDepartmentIndexes(db);
+    const updated = await db.collection<DepartmentDocument>(DEPARTMENT_COLLECTION).findOneAndUpdate(
+      { _id: new ObjectId(id) },
+      { $set: { ...parsed.data, updatedAt: new Date() } },
+      { returnDocument: "after" },
+    );
+    if (!updated) {
+      response.status(404).json({ success: false, message: "Department not found." });
+      return;
+    }
+
+    response.json({ success: true, data: serializeDepartment(updated) });
+  } catch (error) {
+    if (isDuplicateKeyError(error)) {
+      response.status(409).json({ success: false, message: "A department with this specialty already exists." });
+      return;
+    }
+    next(error);
+  }
+});
 
 router.get("/users", async (request, response, next) => {
   try {
