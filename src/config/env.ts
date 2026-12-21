@@ -98,3 +98,18 @@ export function getPaymentConfig() {
 
   return result.data;
 }
+
+const dailyConfigSchema = z.object({
+  DAILY_API_KEY: z.preprocess(
+    (value) => (typeof value === "string" && !value.trim() ? undefined : value),
+    z.string().trim().min(1).optional(),
+  ),
+});
+
+export function getDailyApiKey(): string | undefined {
+  const result = dailyConfigSchema.safeParse(process.env);
+  if (!result.success) {
+    throw new Error("Daily configuration is invalid: DAILY_API_KEY.");
+  }
+  return result.data.DAILY_API_KEY;
+}

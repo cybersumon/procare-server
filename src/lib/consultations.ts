@@ -54,6 +54,31 @@ export function isActiveConsultationShareStatus(status: unknown): boolean {
   return status === "confirmed" || status === "in_progress";
 }
 
+export function canStartOnlineConsultationMeeting(
+  actor: { id: string; role: UserRole },
+  appointment: { doctorUserId: unknown; mode: unknown; status: unknown },
+): boolean {
+  return (
+    appointment.mode === "online" &&
+    isActiveConsultationShareStatus(appointment.status) &&
+    canAccessAssignedConsultation(actor, appointment)
+  );
+}
+
+export function canJoinOnlineConsultationMeeting(
+  actor: { id: string; role: UserRole },
+  appointment: { patientId: unknown; mode: unknown; status: unknown },
+): boolean {
+  return (
+    actor.role === "user" &&
+    ObjectId.isValid(actor.id) &&
+    appointment.mode === "online" &&
+    isActiveConsultationShareStatus(appointment.status) &&
+    appointment.patientId instanceof ObjectId &&
+    appointment.patientId.equals(new ObjectId(actor.id))
+  );
+}
+
 export function canAccessAssignedConsultation(
   actor: { id: string; role: UserRole },
   appointment: { doctorUserId: unknown },

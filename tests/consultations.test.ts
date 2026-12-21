@@ -6,9 +6,11 @@ import { ObjectId } from "mongodb";
 import app from "../src/index.js";
 import {
   canReadConsultation,
+  canJoinOnlineConsultationMeeting,
   canReadSharedConsultation,
   canReadSharedMedicalProfile,
   canManageConsultationSharing,
+  canStartOnlineConsultationMeeting,
   canWriteConsultation,
   canAccessAssignedConsultation,
   consultationInputSchema,
@@ -138,6 +140,52 @@ test("consultation records are unavailable before a visit starts", () => {
   assert.equal(isConsultationStatusAvailable("cancelled"), false);
 });
 
+test("online meetings require the assigned practitioner or owning patient and an active online visit", () => {
+  const patientId = new ObjectId();
+  const doctorUserId = new ObjectId();
+  const appointment = {
+    patientId,
+    doctorUserId,
+    mode: "online",
+    status: "confirmed",
+  };
+
+  assert.equal(
+    canStartOnlineConsultationMeeting({ id: String(doctorUserId), role: "doctor" }, appointment),
+    true,
+  );
+  assert.equal(
+    canStartOnlineConsultationMeeting({ id: String(doctorUserId), role: "operator" }, appointment),
+    true,
+  );
+  assert.equal(
+    canStartOnlineConsultationMeeting({ id: String(new ObjectId()), role: "doctor" }, appointment),
+    false,
+  );
+  assert.equal(
+    canJoinOnlineConsultationMeeting({ id: String(patientId), role: "user" }, appointment),
+    true,
+  );
+  assert.equal(
+    canJoinOnlineConsultationMeeting({ id: String(new ObjectId()), role: "user" }, appointment),
+    false,
+  );
+  assert.equal(
+    canStartOnlineConsultationMeeting(
+      { id: String(doctorUserId), role: "doctor" },
+      { ...appointment, mode: "in_person" },
+    ),
+    false,
+  );
+  assert.equal(
+    canJoinOnlineConsultationMeeting(
+      { id: String(patientId), role: "user" },
+      { ...appointment, status: "completed" },
+    ),
+    false,
+  );
+});
+
 test("consultation endpoints require JWT authentication", async (context) => {
   const server = app.listen(0, "127.0.0.1");
   await once(server, "listening");
@@ -163,6 +211,15 @@ test("consultation endpoints require JWT authentication", async (context) => {
     "/api/consultations/appointments/507f1f77bcf86cd799439011/sharing",
   ]) {
     const response = await fetch(`${baseUrl}${path}`);
+    assert.equal(response.status, 401);
+    assert.equal(response.headers.get("cache-control"), "private, no-store");
+  }
+
+  for (const path of [
+    "/api/consultations/appointments/507f1f77bcf86cd799439011/meeting/start",
+    "/api/consultations/appointments/507f1f77bcf86cd799439011/meeting/join",
+  ]) {
+    const response = await fetch(`${baseUrl}${path}`, { method: "POST" });
     assert.equal(response.status, 401);
     assert.equal(response.headers.get("cache-control"), "private, no-store");
   }

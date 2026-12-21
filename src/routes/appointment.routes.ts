@@ -1,7 +1,8 @@
-import { Router } from "express";
+import { Router, type Response } from "express";
 import { ObjectId } from "mongodb";
 
 import { getMongoConnection } from "../config/database.js";
+import { getDailyApiKey } from "../config/env.js";
 import {
   APPOINTMENT_COLLECTION,
   appointmentListQuerySchema,
@@ -14,6 +15,13 @@ import {
   HOLD_DURATION_MS,
   serializeAdminAppointment,
 } from "../lib/appointments.js";
+import {
+  closeConsultationMeeting,
+  DailyConfigurationUnavailableError,
+  MeetingSetupInProgressError,
+  type ConsultationMeetingAppointment,
+} from "../lib/consultation-meetings.js";
+import { DailyProviderError } from "../lib/daily.js";
 import { DOCTOR_COLLECTION } from "../lib/doctor-verification.js";
 import { ensureScheduleIndexes, SCHEDULE_COLLECTION } from "../lib/slots.js";
 import { requireAuth } from "../middleware/auth.middleware.js";
@@ -21,6 +29,27 @@ import { requireRole } from "../middleware/role.middleware.js";
 
 const router = Router();
 router.use(requireAuth);
+
+function handleMeetingClosureError(error: unknown, response: Response): boolean {
+  if (
+    error instanceof DailyConfigurationUnavailableError ||
+    error instanceof DailyProviderError
+  ) {
+    response.status(503).json({
+      success: false,
+      message: "The video meeting could not be closed. Retry the appointment action.",
+    });
+    return true;
+  }
+  if (error instanceof MeetingSetupInProgressError) {
+    response.status(409).json({
+      success: false,
+      message: "Meeting setup is in progress. Retry the appointment action shortly.",
+    });
+    return true;
+  }
+  return false;
+}
 
 function serializeAppointment(doc: Record<string, unknown>) {
   const { _id, patientId, doctorId, doctorUserId, ...rest } = doc;
@@ -400,7 +429,9 @@ router.patch("/:id/cancel", async (request, response, next) => {
 
     const appointments = db.collection(APPOINTMENT_COLLECTION);
     const schedules = db.collection(SCHEDULE_COLLECTION);
-    const existing = await appointments.findOne({ _id: appointmentId });
+    const existing = await db
+      .collection<ConsultationMeetingAppointment>(APPOINTMENT_COLLECTION)
+      .findOne({ _id: appointmentId });
 
     if (!existing) {
       response.status(404).json({ success: false, message: "Appointment not found." });
@@ -415,6 +446,13 @@ router.patch("/:id/cancel", async (request, response, next) => {
     if (existing.status !== "pending") {
       response.status(409).json({ success: false, message: "Only pending appointments can be cancelled." });
       return;
+    }
+
+    try {
+      await closeConsultationMeeting(db, existing, getDailyApiKey());
+    } catch (error) {
+      if (handleMeetingClosureError(error, response)) return;
+      throw error;
     }
 
     const now = new Date();
@@ -501,7 +539,9 @@ router.patch("/:id/status", requireRole("doctor", "operator"), async (request, r
     await ensureAppointmentIndexes(db);
     const appointments = db.collection(APPOINTMENT_COLLECTION);
 
-    const existing = await appointments.findOne({ _id: appointmentId });
+    const existing = await db
+      .collection<ConsultationMeetingAppointment>(APPOINTMENT_COLLECTION)
+      .findOne({ _id: appointmentId });
     if (!existing) {
       response.status(404).json({ success: false, message: "Appointment not found." });
       return;
@@ -515,6 +555,15 @@ router.patch("/:id/status", requireRole("doctor", "operator"), async (request, r
     if (!canDoctorTransitionStatus(existing.status, parsed.data.status)) {
       response.status(409).json({ success: false, message: "Invalid appointment status transition." });
       return;
+    }
+
+    if (parsed.data.status === "completed") {
+      try {
+        await closeConsultationMeeting(db, existing, getDailyApiKey());
+      } catch (error) {
+        if (handleMeetingClosureError(error, response)) return;
+        throw error;
+      }
     }
 
     const now = new Date();

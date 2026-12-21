@@ -1,14 +1,26 @@
-import { Router } from "express";
+import { Router, type NextFunction, type Response } from "express";
 import { ObjectId, type Document } from "mongodb";
 
 import { getMongoConnection } from "../config/database.js";
+import { getDailyApiKey } from "../config/env.js";
 import { APPOINTMENT_COLLECTION } from "../lib/appointments.js";
+import {
+  DailyConfigurationUnavailableError,
+  joinOnlineConsultationMeeting,
+  MeetingNotReadyError,
+  MeetingSetupInProgressError,
+  startOnlineConsultationMeeting,
+} from "../lib/consultation-meetings.js";
+import { DailyProviderError } from "../lib/daily.js";
 import { normalizePatientMedicalProfile } from "../lib/patient-medical-profile.js";
 import {
+  canJoinOnlineConsultationMeeting,
+  canAccessAssignedConsultation,
   canReadConsultation,
   canReadSharedConsultation,
   canReadSharedMedicalProfile,
   canManageConsultationSharing,
+  canStartOnlineConsultationMeeting,
   canWriteConsultation,
   CONSULTATION_COLLECTION,
   CONSULTATION_SHARE_COLLECTION,
@@ -39,6 +51,7 @@ interface AppointmentForConsultation extends Document {
   patientId: ObjectId;
   doctorUserId: ObjectId;
   status: string;
+  mode: string;
   updatedAt?: Date;
 }
 
@@ -59,6 +72,34 @@ function serializeConsultation(doc: Record<string, unknown>) {
     createdAt: doc.createdAt,
     updatedAt: doc.updatedAt,
   };
+}
+
+function handleMeetingError(error: unknown, response: Response, next: NextFunction): void {
+  if (
+    error instanceof DailyConfigurationUnavailableError ||
+    error instanceof DailyProviderError
+  ) {
+    response.status(503).json({
+      success: false,
+      message: "Video meetings are temporarily unavailable. Please retry.",
+    });
+    return;
+  }
+  if (error instanceof MeetingSetupInProgressError) {
+    response.status(409).json({
+      success: false,
+      message: "Meeting setup is in progress. Please retry shortly.",
+    });
+    return;
+  }
+  if (error instanceof MeetingNotReadyError) {
+    response.status(409).json({
+      success: false,
+      message: "A video meeting is not available for this appointment.",
+    });
+    return;
+  }
+  next(error);
 }
 
 function formatDhakaDate(value: unknown): string {
@@ -203,6 +244,94 @@ router.get("/history", requireRole("user"), async (request, response, next) => {
     next(error);
   }
 });
+
+router.post(
+  "/appointments/:appointmentId/meeting/start",
+  requireRole("doctor", "operator"),
+  async (request, response, next) => {
+    try {
+      const appointmentId = request.params.appointmentId;
+      const actor = request.authUser;
+      if (
+        typeof appointmentId !== "string" ||
+        !ObjectId.isValid(appointmentId) ||
+        !actor ||
+        !ObjectId.isValid(actor.id)
+      ) {
+        response.status(400).json({ success: false, message: "Invalid meeting request." });
+        return;
+      }
+
+      const { db } = await getMongoConnection();
+      const appointment = await db
+        .collection<AppointmentForConsultation>(APPOINTMENT_COLLECTION)
+        .findOne({ _id: new ObjectId(appointmentId) });
+      if (!appointment) {
+        response.status(404).json({ success: false, message: "Appointment not found." });
+        return;
+      }
+      if (!canAccessAssignedConsultation(actor, appointment)) {
+        response.status(403).json({ success: false, message: "Only the assigned doctor or operator can start this meeting." });
+        return;
+      }
+      if (!canStartOnlineConsultationMeeting(actor, appointment)) {
+        response.status(409).json({ success: false, message: "Online meetings require an online confirmed or in-progress appointment." });
+        return;
+      }
+
+      const data = await startOnlineConsultationMeeting(db, appointment, getDailyApiKey());
+      response.json({ success: true, data });
+    } catch (error) {
+      handleMeetingError(error, response, next);
+    }
+  },
+);
+
+router.post(
+  "/appointments/:appointmentId/meeting/join",
+  requireRole("user"),
+  async (request, response, next) => {
+    try {
+      const appointmentId = request.params.appointmentId;
+      const actor = request.authUser;
+      if (
+        typeof appointmentId !== "string" ||
+        !ObjectId.isValid(appointmentId) ||
+        !actor ||
+        !ObjectId.isValid(actor.id)
+      ) {
+        response.status(400).json({ success: false, message: "Invalid meeting request." });
+        return;
+      }
+
+      const { db } = await getMongoConnection();
+      const appointment = await db
+        .collection<AppointmentForConsultation>(APPOINTMENT_COLLECTION)
+        .findOne({ _id: new ObjectId(appointmentId) });
+      if (!appointment) {
+        response.status(404).json({ success: false, message: "Appointment not found." });
+        return;
+      }
+      if (
+        actor.role !== "user" ||
+        !(appointment.patientId instanceof ObjectId) ||
+        !appointment.patientId.equals(new ObjectId(actor.id))
+      ) {
+        response.status(403).json({ success: false, message: "Only the owning patient can join this meeting." });
+        return;
+      }
+      if (!canJoinOnlineConsultationMeeting(actor, appointment)) {
+        response.status(409).json({ success: false, message: "Online meetings require an online confirmed or in-progress appointment." });
+        return;
+      }
+
+      const data = await joinOnlineConsultationMeeting(db, appointment, getDailyApiKey());
+      response.json({ success: true, data });
+    } catch (error) {
+      handleMeetingError(error, response, next);
+    }
+  },
+);
 
 router.get("/appointments/:appointmentId/sharing", requireRole("user"), async (request, response, next) => {
   try {
