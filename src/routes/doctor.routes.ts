@@ -12,6 +12,12 @@ import {
   publicDoctorProjection,
   publicDoctorQuerySchema,
 } from "../lib/doctor-verification.js";
+import {
+  ensureScheduleIndexes,
+  getTodayDhakaDate,
+  SCHEDULE_COLLECTION,
+  slotDateQuerySchema,
+} from "../lib/slots.js";
 import { requireAuth } from "../middleware/auth.middleware.js";
 import { requireRole } from "../middleware/role.middleware.js";
 
@@ -170,6 +176,112 @@ router.get("/:id", async (request, response, next) => {
     }
 
     response.json({ success: true, data: doctor });
+  } catch (error) {
+    next(error);
+  }
+});
+
+// কেবল eligible active ডাক্তারের ভবিষ্যতের available slot public-এ দেখাই।
+router.get("/:id/slots", async (request, response, next) => {
+  try {
+    const id = request.params.id;
+    const parsedQuery = slotDateQuerySchema.safeParse(request.query);
+    if (typeof id !== "string" || !ObjectId.isValid(id) || !parsedQuery.success) {
+      response.status(400).json({ success: false, message: "Invalid doctor slot query." });
+      return;
+    }
+
+    const doctorObjectId = new ObjectId(id);
+    const { db } = await getMongoConnection();
+    await Promise.all([ensureDoctorIndexes(db), ensureScheduleIndexes(db)]);
+
+    const [eligibleDoctor] = await db
+      .collection(DOCTOR_COLLECTION)
+      .aggregate([
+        {
+          $match: {
+            _id: doctorObjectId,
+            verificationStatus: "approved",
+            verifiedBadge: true,
+          },
+        },
+        {
+          $lookup: {
+            from: "user",
+            localField: "userId",
+            foreignField: "_id",
+            as: "account",
+          },
+        },
+        { $unwind: "$account" },
+        {
+          $match: {
+            "account.role": { $in: ["doctor", "operator"] },
+            $or: [
+              { "account.accountStatus": "active" },
+              { "account.accountStatus": { $exists: false } },
+            ],
+          },
+        },
+        { $project: { _id: 1 } },
+      ])
+      .toArray();
+
+    if (!eligibleDoctor) {
+      response.status(404).json({ success: false, message: "Doctor not found." });
+      return;
+    }
+
+    const now = new Date();
+    const todayDhaka = getTodayDhakaDate(now);
+    const scheduleFilter: Record<string, unknown> = {
+      doctorId: doctorObjectId,
+      localDate: { $gte: todayDhaka },
+    };
+
+    if (parsedQuery.data.localDate) {
+      scheduleFilter.localDate = parsedQuery.data.localDate;
+    } else if (parsedQuery.data.from || parsedQuery.data.to) {
+      const range: Record<string, string> = { $gte: todayDhaka };
+      if (parsedQuery.data.from && parsedQuery.data.from > todayDhaka) range.$gte = parsedQuery.data.from;
+      if (parsedQuery.data.to) range.$lte = parsedQuery.data.to;
+      scheduleFilter.localDate = range;
+    }
+
+    const schedules = await db
+      .collection(SCHEDULE_COLLECTION)
+      .find(scheduleFilter)
+      .sort({ localDate: 1 })
+      .toArray();
+
+    const availableSlots = schedules.flatMap((schedule) => {
+      const slotsList = Array.isArray(schedule.slots) ? schedule.slots : [];
+      return slotsList
+        .filter((slot): slot is Record<string, unknown> => {
+          if (typeof slot !== "object" || slot === null) return false;
+          const startAt = slot.startAt instanceof Date ? slot.startAt : new Date(String(slot.startAt));
+          if (Number.isNaN(startAt.getTime()) || startAt.getTime() <= now.getTime()) return false;
+          if (slot.state === "available") return true;
+          if (slot.state === "held" && slot.expiresAt) {
+            const expiresAt = slot.expiresAt instanceof Date ? slot.expiresAt : new Date(String(slot.expiresAt));
+            return !Number.isNaN(expiresAt.getTime()) && expiresAt.getTime() <= now.getTime();
+          }
+          return false;
+        })
+        .map((slot) => ({
+          slotId: slot.slotId,
+          localDate: schedule.localDate,
+          start: slot.start,
+          end: slot.end,
+          startAt: slot.startAt,
+          endAt: slot.endAt,
+          fee: slot.fee,
+          mode: slot.mode,
+          state: "available" as const,
+        }));
+    });
+
+    response.json({ success: true, data: availableSlots });
   } catch (error) {
     next(error);
   }

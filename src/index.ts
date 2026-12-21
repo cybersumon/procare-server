@@ -8,6 +8,7 @@ import { getAuthConfig } from "./config/env.js";
 import userRoutes from "./routes/user.routes.js";
 import adminRoutes from "./routes/admin.routes.js";
 import doctorRoutes from "./routes/doctor.routes.js";
+import slotRoutes from "./routes/slot.routes.js";
 import { errorHandler } from "./middleware/error.middleware.js";
 
 const app = express();
@@ -65,6 +66,7 @@ app.get("/api/health", (_request, response) => {
 app.use("/api/users", userRoutes);
 app.use("/api/admin", adminRoutes);
 app.use("/api/doctors", doctorRoutes);
+app.use("/api/slots", slotRoutes);
 
 // অজানা API endpoint handling
 app.use((_request, response) => {
