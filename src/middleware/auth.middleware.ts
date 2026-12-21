@@ -10,95 +10,109 @@ import type { UserRole } from "../types/express.js";
 let jwks: ReturnType<typeof createRemoteJWKSet> | undefined;
 
 export const requireAuth: RequestHandler = async (
-  request,
-  response,
-  next,
+    request,
+    response,
+    next,
 ) => {
-  const authorization = request.headers.authorization;
+    const authorization = request.headers.authorization;
 
-  // Bearer token আছে কি না পরীক্ষা
-  if (!authorization?.startsWith("Bearer ")) {
-    response.status(401).json({
-      success: false,
-      message: "Authentication required.",
-    });
-    return;
-  }
-
-  const token = authorization.slice(7).trim();
-
-  let userId: string;
-
-  try {
-    const config = getAuthConfig();
-
-    // Better Auth-এর public signing key ব্যবহার
-    jwks ??= createRemoteJWKSet(
-      new URL("/api/auth/jwks", config.BETTER_AUTH_URL),
-    );
-
-    // JWT signature, issuer, audience এবং expiry যাচাই
-    const { payload } = await jwtVerify(token, jwks, {
-      issuer: config.BETTER_AUTH_URL,
-      audience: "procare-api",
-      algorithms: ["EdDSA"],
-      requiredClaims: ["sub", "iat", "exp"],
-    });
-
-    if (
-      typeof payload.sub !== "string" ||
-      !ObjectId.isValid(payload.sub)
-    ) {
-      throw new Error("Invalid user ID.");
+    // Bearer token আছে কি না পরীক্ষা
+    if (!authorization?.startsWith("Bearer ")) {
+        response.status(401).json({
+            success: false,
+            message: "Authentication required.",
+        });
+        return;
     }
 
-    userId = payload.sub;
-  } catch {
-    response.status(401).json({
-      success: false,
-      message: "Invalid or expired access token.",
-    });
-    return;
-  }
+    const token = authorization.slice(7).trim();
 
-  try {
-    const db = await getDatabase();
+    let userId: string;
 
-    // সর্বশেষ role সরাসরি database থেকে যাচাই
-    const user = await db.collection("user").findOne({
-      _id: new ObjectId(userId),
-    });
+    try {
+        const config = getAuthConfig();
 
-    if (!user || typeof user.email !== "string") {
-      response.status(401).json({
-        success: false,
-        message: "User account not found.",
-      });
-      return;
+        // Better Auth-এর public signing key ব্যবহার
+        jwks ??= createRemoteJWKSet(
+            new URL("/api/auth/jwks", config.BETTER_AUTH_URL),
+        );
+
+        // JWT signature, issuer, audience এবং expiry যাচাই
+        const { payload } = await jwtVerify(token, jwks, {
+            issuer: config.BETTER_AUTH_URL,
+            audience: "procare-api",
+            algorithms: ["EdDSA"],
+            requiredClaims: ["sub", "iat", "exp"],
+        });
+
+        if (
+            typeof payload.sub !== "string" ||
+            !ObjectId.isValid(payload.sub)
+        ) {
+            throw new Error("Invalid user ID.");
+        }
+
+        userId = payload.sub;
+    } catch {
+        response.status(401).json({
+            success: false,
+            message: "Invalid or expired access token.",
+        });
+        return;
     }
 
-    const allowedRoles: UserRole[] = [
-      "user",
-      "operator",
-      "admin",
-    ];
+    try {
+        const db = await getDatabase();
 
-    if (!allowedRoles.includes(user.role as UserRole)) {
-      response.status(403).json({
-        success: false,
-        message: "Invalid user role.",
-      });
-      return;
+        // সর্বশেষ role সরাসরি database থেকে যাচাই
+        const user = await db.collection("user").findOne({
+            _id: new ObjectId(userId),
+        });
+
+        if (!user || typeof user.email !== "string") {
+            response.status(401).json({
+                success: false,
+                message: "User account not found.",
+            });
+            return;
+        }
+
+        const allowedRoles: UserRole[] = [
+            "user",
+            "doctor",
+            "operator",
+            "admin",
+        ];
+
+        if (!allowedRoles.includes(user.role as UserRole)) {
+            response.status(403).json({
+                success: false,
+                message: "Invalid user role.",
+            });
+            return;
+        }
+// পুরোনো user-দের accountStatus না থাকলে active ধরা হবে
+const accountStatus = user.accountStatus ?? "active";
+
+// Suspended অথবা invalid account protected API ব্যবহার করতে পারবে না
+if (accountStatus !== "active") {
+  response.status(403).json({
+    success: false,
+    message: "Your account is suspended or inactive.",
+  });
+
+  return;
+}
+
+      request.authUser = {
+  id: userId,
+  email: user.email,
+  role: user.role as UserRole,
+  accountStatus: "active",
+};
+
+        next();
+    } catch (error) {
+        next(error);
     }
-
-    request.authUser = {
-      id: userId,
-      email: user.email,
-      role: user.role as UserRole,
-    };
-
-    next();
-  } catch (error) {
-    next(error);
-  }
 };

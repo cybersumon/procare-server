@@ -39,4 +39,18 @@ router.get(
   },
 );
 
+
+// শুধুমাত্র Doctor এই API ব্যবহার করতে পারবে
+router.get(
+  "/doctor/check",
+  requireAuth,
+  requireRole("doctor"),
+  (_request, response) => {
+    response.status(200).json({
+      success: true,
+      message: "Doctor access granted.",
+    });
+  },
+);
+
 export default router;

@@ -4,6 +4,7 @@ import { jwt } from "better-auth/plugins";
 
 import { getMongoConnection } from "../config/database.js";
 import { getAuthConfig } from "../config/env.js";
+import { ObjectId } from "mongodb";
 
 // Better Auth instance তৈরি করার function
 async function createAuth() {
@@ -26,6 +27,22 @@ async function createAuth() {
       client,
     }),
 
+    databaseHooks: {
+      session: {
+        create: {
+          before: async (session) => {
+            if (!ObjectId.isValid(session.userId)) return false;
+            const user = await db.collection("user").findOne(
+              { _id: new ObjectId(session.userId) },
+              { projection: { accountStatus: 1 } },
+            );
+            // Suspended account নতুন session তৈরি করতে পারবে না।
+            return Boolean(user && (user.accountStatus ?? "active") === "active");
+          },
+        },
+      },
+    },
+
     // Email এবং Password Authentication
     emailAndPassword: {
       enabled: true,
@@ -47,19 +64,24 @@ async function createAuth() {
           }
         : {},
 
-    // User role configuration
     user: {
-      additionalFields: {
-        role: {
-          type: "string",
-          required: false,
-          defaultValue: "user",
-
-          // Registration থেকে role পরিবর্তন করা যাবে না
-          input: false,
-        },
-      },
+  additionalFields: {
+    role: {
+      type: "string",
+      required: false,
+      defaultValue: "user",
+      input: false,
     },
+
+    // Account সক্রিয় নাকি suspended তা নির্ধারণ করবে
+    accountStatus: {
+      type: "string",
+      required: false,
+      defaultValue: "active",
+      input: false,
+    },
+  },
+},
 
     // Better Auth JWT Plugin
     plugins: [

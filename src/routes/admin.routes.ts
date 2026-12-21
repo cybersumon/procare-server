@@ -1,0 +1,92 @@
+import { Router } from "express";
+import { ObjectId } from "mongodb";
+import { z } from "zod";
+
+import { getMongoConnection } from "../config/database.js";
+import { requireAuth } from "../middleware/auth.middleware.js";
+import { requireRole } from "../middleware/role.middleware.js";
+
+const router = Router();
+router.use(requireAuth, requireRole("admin"));
+
+export const listQuerySchema = z.object({
+  page: z.coerce.number().int().min(1).default(1),
+  limit: z.coerce.number().int().min(1).max(50).default(20),
+  search: z.string().trim().max(100).optional(),
+  role: z.enum(["user", "doctor", "operator", "admin"]).optional(),
+  status: z.enum(["active", "suspended"]).optional(),
+});
+
+export const statusSchema = z.object({ status: z.enum(["active", "suspended"]) }).strict();
+
+export function canChangeStatus(actorId: string, targetId: string, targetRole: unknown, status: "active" | "suspended"): boolean {
+  return status !== "suspended" || (actorId !== targetId && targetRole !== "admin");
+}
+
+const publicFields = { name: 1, email: 1, role: 1, accountStatus: 1, emailVerified: 1, createdAt: 1, updatedAt: 1 };
+
+router.get("/users", async (request, response, next) => {
+  try {
+    const parsed = listQuerySchema.safeParse(request.query);
+    if (!parsed.success) { response.status(400).json({ success: false, message: "Invalid query." }); return; }
+    const { page, limit, search, role, status } = parsed.data;
+    const filter: Record<string, unknown> = {};
+    if (role) filter.role = role;
+    if (status === "suspended") filter.accountStatus = "suspended";
+    if (status === "active") filter.$or = [{ accountStatus: "active" }, { accountStatus: { $exists: false } }];
+    if (search) {
+      const safeSearch = search.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      filter.$and = [{ $or: [{ name: { $regex: safeSearch, $options: "i" } }, { email: { $regex: safeSearch, $options: "i" } }] }];
+    }
+    const { db } = await getMongoConnection();
+    const users = db.collection("user");
+    const [items, total] = await Promise.all([
+      users.find(filter).project(publicFields).sort({ _id: -1 }).skip((page - 1) * limit).limit(limit).toArray(),
+      users.countDocuments(filter),
+    ]);
+    response.json({ success: true, data: items.map(({ _id, ...user }) => ({ id: String(_id), ...user })), total, page, limit });
+  } catch (error) { next(error); }
+});
+
+router.get("/users/:id", async (request, response, next) => {
+  try {
+    const id = request.params.id;
+    if (typeof id !== "string" || !ObjectId.isValid(id)) { response.status(400).json({ success: false, message: "Invalid user ID." }); return; }
+    const { db } = await getMongoConnection();
+    const user = await db.collection("user").findOne({ _id: new ObjectId(id) }, { projection: publicFields });
+    if (!user) { response.status(404).json({ success: false, message: "User not found." }); return; }
+    const { _id, ...fields } = user;
+    response.json({ success: true, data: { id: String(_id), ...fields } });
+  } catch (error) { next(error); }
+});
+
+router.patch("/users/:id/status", async (request, response, next) => {
+  try {
+    const id = request.params.id;
+    const parsed = statusSchema.safeParse(request.body);
+    if (typeof id !== "string" || !ObjectId.isValid(id) || !parsed.success) { response.status(400).json({ success: false, message: "Invalid status request." }); return; }
+    const targetId = new ObjectId(id);
+    if (parsed.data.status === "suspended" && id === request.authUser?.id) { response.status(403).json({ success: false, message: "Cannot suspend your own account." }); return; }
+    const { client, db } = await getMongoConnection();
+    const users = db.collection("user");
+    const target = await users.findOne({ _id: targetId }, { projection: { role: 1, accountStatus: 1 } });
+    if (!target) { response.status(404).json({ success: false, message: "User not found." }); return; }
+    if (!canChangeStatus(request.authUser?.id ?? "", id, target.role, parsed.data.status)) { response.status(403).json({ success: false, message: "Cannot suspend an admin account." }); return; }
+    // Status ও session revocation একই transaction-এ রাখি।
+    const session = client.startSession();
+    try {
+      await session.withTransaction(async () => {
+        const result = await users.updateOne(
+          { _id: targetId, ...(parsed.data.status === "suspended" ? { role: { $ne: "admin" } } : {}) },
+          { $set: { accountStatus: parsed.data.status } },
+          { session },
+        );
+        if (result.matchedCount !== 1) throw new Error("Account status conflict.");
+        if (parsed.data.status === "suspended") await db.collection("session").deleteMany({ userId: id }, { session });
+      });
+    } finally { await session.endSession(); }
+    response.json({ success: true, status: parsed.data.status });
+  } catch (error) { next(error); }
+});
+
+export default router;

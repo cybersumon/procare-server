@@ -1,15 +1,23 @@
-export type UserRole = "user" | "operator" | "admin";
+export type UserRole =
+  | "user"
+  | "doctor"
+  | "operator"
+  | "admin";
+
+export type AccountStatus =
+  | "active"
+  | "suspended";
 
 export interface AuthenticatedUser {
   id: string;
   email: string;
   role: UserRole;
+  accountStatus: AccountStatus;
 }
 
 declare global {
   namespace Express {
     interface Request {
-      // JWT verify হওয়ার পরে user information এখানে থাকবে
       authUser?: AuthenticatedUser;
     }
   }
