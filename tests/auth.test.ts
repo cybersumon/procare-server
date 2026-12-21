@@ -3,6 +3,8 @@ import { once } from "node:events";
 import { test } from "node:test";
 
 import app from "../src/index.js";
+import { isActiveAccountStatus } from "../src/lib/auth.js";
+import { isTokenVersionValid } from "../src/middleware/auth.middleware.js";
 
 test("Protected API security tests", async (context) => {
   const server = app.listen(0, "127.0.0.1");
@@ -72,4 +74,22 @@ test("Protected API security tests", async (context) => {
 
     assert.equal(response.status, 404);
   });
+});
+
+test("Account status check for session creation", () => {
+  assert.equal(isActiveAccountStatus(null), false);
+  assert.equal(isActiveAccountStatus(undefined), false);
+  assert.equal(isActiveAccountStatus({ accountStatus: "suspended" }), false);
+  assert.equal(isActiveAccountStatus({ accountStatus: "active" }), true);
+  assert.equal(isActiveAccountStatus({}), true);
+});
+
+test("Token version validation handles legacy and revoked tokens", () => {
+  assert.equal(isTokenVersionValid(undefined, undefined), true);
+  assert.equal(isTokenVersionValid(0, undefined), true);
+  assert.equal(isTokenVersionValid(undefined, 1), false);
+  assert.equal(isTokenVersionValid(0, 1), false);
+  assert.equal(isTokenVersionValid(1, 1), true);
+  assert.equal(isTokenVersionValid("1", 1), false);
+  assert.equal(isTokenVersionValid(null, 0), false);
 });

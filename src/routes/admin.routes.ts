@@ -23,6 +23,18 @@ export function canChangeStatus(actorId: string, targetId: string, targetRole: u
   return status !== "suspended" || (actorId !== targetId && targetRole !== "admin");
 }
 
+// Better Auth MongoDB adapter session.userId সাধারণত ObjectId হিসেবে রাখে, তাই উভয় ধরনেই revoke করি।
+export function buildSessionRevocationFilter(userId: string): { userId: { $in: Array<string | ObjectId> } } {
+  return { userId: { $in: ObjectId.isValid(userId) ? [userId, new ObjectId(userId)] : [userId] } };
+}
+
+// Suspend হলে atomic ভাবে tokenVersion বাড়াই যাতে reactivate-এর পরও পুরোনো JWT অকার্যকর থাকে।
+export function buildStatusUpdateDocument(status: "active" | "suspended", now = new Date()) {
+  return status === "suspended"
+    ? { $set: { accountStatus: status, updatedAt: now }, $inc: { tokenVersion: 1 } }
+    : { $set: { accountStatus: status, updatedAt: now } };
+}
+
 const publicFields = { name: 1, email: 1, role: 1, accountStatus: 1, emailVerified: 1, createdAt: 1, updatedAt: 1 };
 
 router.get("/users", async (request, response, next) => {
@@ -78,11 +90,11 @@ router.patch("/users/:id/status", async (request, response, next) => {
       await session.withTransaction(async () => {
         const result = await users.updateOne(
           { _id: targetId, ...(parsed.data.status === "suspended" ? { role: { $ne: "admin" } } : {}) },
-          { $set: { accountStatus: parsed.data.status } },
+          buildStatusUpdateDocument(parsed.data.status),
           { session },
         );
         if (result.matchedCount !== 1) throw new Error("Account status conflict.");
-        if (parsed.data.status === "suspended") await db.collection("session").deleteMany({ userId: id }, { session });
+        if (parsed.data.status === "suspended") await db.collection("session").deleteMany(buildSessionRevocationFilter(id), { session });
       });
     } finally { await session.endSession(); }
     response.json({ success: true, status: parsed.data.status });

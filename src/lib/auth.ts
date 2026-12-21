@@ -6,6 +6,15 @@ import { getMongoConnection } from "../config/database.js";
 import { getAuthConfig } from "../config/env.js";
 import { ObjectId } from "mongodb";
 
+// Suspended বা অনুপস্থিত account-এর জন্য session তৈরি বন্ধ রাখতে status যাচাই করি।
+export function isActiveAccountStatus(
+  user: object | null | undefined,
+): boolean {
+  if (!user) return false;
+  const accountStatus = "accountStatus" in user ? user.accountStatus : undefined;
+  return (accountStatus ?? "active") === "active";
+}
+
 // Better Auth instance তৈরি করার function
 async function createAuth() {
   const config = getAuthConfig();
@@ -30,14 +39,17 @@ async function createAuth() {
     databaseHooks: {
       session: {
         create: {
-          before: async (session) => {
+          before: async (session, ctx) => {
             if (!ObjectId.isValid(session.userId)) return false;
-            const user = await db.collection("user").findOne(
-              { _id: new ObjectId(session.userId) },
-              { projection: { accountStatus: 1 } },
-            );
-            // Suspended account নতুন session তৈরি করতে পারবে না।
-            return Boolean(user && (user.accountStatus ?? "active") === "active");
+            // Transaction-এর ভেতরে uncommitted user খুঁজতে Better Auth-এর internalAdapter ব্যবহার করি।
+            const user = ctx?.context?.internalAdapter
+              ? await ctx.context.internalAdapter.findUserById(session.userId)
+              : await db.collection("user").findOne(
+                  { _id: new ObjectId(session.userId) },
+                  { projection: { accountStatus: 1 } },
+                );
+            // Suspended অথবা অনুপস্থিত account নতুন session তৈরি করতে পারবে না।
+            return isActiveAccountStatus(user);
           },
         },
       },
@@ -80,6 +92,14 @@ async function createAuth() {
       defaultValue: "active",
       input: false,
     },
+
+    // Suspend হলে এই version বেড়ে পুরোনো JWT স্থায়ীভাবে বাতিল করে
+    tokenVersion: {
+      type: "number",
+      required: false,
+      defaultValue: 0,
+      input: false,
+    },
   },
 },
 
@@ -90,6 +110,10 @@ async function createAuth() {
           issuer: config.BETTER_AUTH_URL,
           audience: "procare-api",
           expirationTime: "15m",
+          definePayload: ({ user }) => ({
+            ...user,
+            tokenVersion: typeof user.tokenVersion === "number" ? user.tokenVersion : 0,
+          }),
         },
       }),
     ],

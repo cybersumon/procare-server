@@ -9,6 +9,16 @@ import type { UserRole } from "../types/express.js";
 
 let jwks: ReturnType<typeof createRemoteJWKSet> | undefined;
 
+// Legacy user/token (undefined -> 0) নিরাপদে সামলে JWT-এর tokenVersion DB-এর সাথে মেলাই।
+export function isTokenVersionValid(jwtTokenVersion: unknown, dbTokenVersion: unknown): boolean {
+    if (jwtTokenVersion !== undefined && typeof jwtTokenVersion !== "number") {
+        return false;
+    }
+    const tokenVersion = jwtTokenVersion ?? 0;
+    const currentVersion = typeof dbTokenVersion === "number" ? dbTokenVersion : 0;
+    return tokenVersion === currentVersion;
+}
+
 export const requireAuth: RequestHandler = async (
     request,
     response,
@@ -28,6 +38,7 @@ export const requireAuth: RequestHandler = async (
     const token = authorization.slice(7).trim();
 
     let userId: string;
+    let jwtTokenVersion: unknown;
 
     try {
         const config = getAuthConfig();
@@ -53,6 +64,7 @@ export const requireAuth: RequestHandler = async (
         }
 
         userId = payload.sub;
+        jwtTokenVersion = payload.tokenVersion;
     } catch {
         response.status(401).json({
             success: false,
@@ -101,6 +113,14 @@ if (accountStatus !== "active") {
     message: "Your account is suspended or inactive.",
   });
 
+  return;
+}
+
+if (!isTokenVersionValid(jwtTokenVersion, user.tokenVersion)) {
+  response.status(401).json({
+    success: false,
+    message: "Access token has been revoked.",
+  });
   return;
 }
 
