@@ -13,6 +13,7 @@ import appointmentRoutes from "./routes/appointment.routes.js";
 import consultationRoutes from "./routes/consultation.routes.js";
 import paymentRoutes from "./routes/payment.routes.js";
 import analyticsRoutes from "./routes/analytics.routes.js";
+import contactRoutes from "./routes/contact.routes.js";
 import { errorHandler } from "./middleware/error.middleware.js";
 
 const app = express();
@@ -39,7 +40,7 @@ app.use(
     },
     credentials: true,
     methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-    allowedHeaders: ["Content-Type", "Authorization"],
+    allowedHeaders: ["Content-Type", "Authorization", "Idempotency-Key"],
   }),
 );
 
@@ -76,6 +77,7 @@ app.use("/api/appointments", appointmentRoutes);
 app.use("/api/consultations", consultationRoutes);
 app.use("/api/payments", paymentRoutes);
 app.use("/api/analytics", analyticsRoutes);
+app.use("/api/contact", contactRoutes);
 
 // অজানা API endpoint handling
 app.use((_request, response) => {

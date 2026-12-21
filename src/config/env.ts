@@ -106,10 +106,26 @@ const dailyConfigSchema = z.object({
   ),
 });
 
+const imgbbConfigSchema = z.object({
+  IMGBB_API_KEY: z.preprocess(
+    (value) => (typeof value === "string" && !value.trim() ? undefined : value),
+    z.string().trim().min(1).optional(),
+  ),
+});
+
 export function getDailyApiKey(): string | undefined {
   const result = dailyConfigSchema.safeParse(process.env);
   if (!result.success) {
     throw new Error("Daily configuration is invalid: DAILY_API_KEY.");
   }
   return result.data.DAILY_API_KEY;
+}
+
+export function getImgBBApiKey(): string | undefined {
+  loadDotenv({ quiet: true });
+  const result = imgbbConfigSchema.safeParse(process.env);
+  if (!result.success) {
+    throw new Error("ImgBB configuration is invalid: IMGBB_API_KEY.");
+  }
+  return result.data.IMGBB_API_KEY;
 }

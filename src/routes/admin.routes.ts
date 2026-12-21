@@ -1,4 +1,4 @@
-import { Router } from "express";
+import { Router, type RequestHandler } from "express";
 import { ObjectId } from "mongodb";
 import { z } from "zod";
 
@@ -41,10 +41,28 @@ import {
   PAYMENT_COLLECTION,
   serializeAdminTransaction,
 } from "../lib/payments.js";
+import {
+  ensureSupportTicketIndexes,
+  serializeAdminSupportTicket,
+  SUPPORT_TICKET_COLLECTION,
+  supportTicketListQuerySchema,
+  supportTicketStatusSchema,
+  type SupportTicketDocument,
+} from "../lib/support-tickets.js";
 import { requireAuth } from "../middleware/auth.middleware.js";
 import { requireRole } from "../middleware/role.middleware.js";
 
 const router = Router();
+const privateNoStore: RequestHandler = (_request, response, next) => {
+  response.set({
+    "Cache-Control": "private, no-store",
+    Pragma: "no-cache",
+    Vary: "Authorization",
+  });
+  next();
+};
+
+router.use("/tickets", privateNoStore);
 router.use(requireAuth, requireRole("admin"));
 
 export const listQuerySchema = z.object({
@@ -63,6 +81,70 @@ export const adminTransactionQuerySchema = paymentListQuerySchema.extend({
 export function canChangeStatus(actorId: string, targetId: string, targetRole: unknown, status: "active" | "suspended"): boolean {
   return status !== "suspended" || (actorId !== targetId && targetRole !== "admin");
 }
+
+router.get("/tickets", async (request, response, next) => {
+  try {
+    const parsed = supportTicketListQuerySchema.safeParse(request.query);
+    if (!parsed.success) {
+      response.status(400).json({ success: false, message: "Invalid support ticket query." });
+      return;
+    }
+
+    const { page, limit, status } = parsed.data;
+    const filter: Record<string, unknown> = {};
+    if (status) filter.status = status;
+
+    const { db } = await getMongoConnection();
+    await ensureSupportTicketIndexes(db);
+    const tickets = db.collection<SupportTicketDocument>(SUPPORT_TICKET_COLLECTION);
+    const [items, total] = await Promise.all([
+      tickets
+        .find(filter)
+        .sort({ createdAt: -1, _id: -1 })
+        .skip((page - 1) * limit)
+        .limit(limit)
+        .toArray(),
+      tickets.countDocuments(filter),
+    ]);
+
+    response.json({
+      success: true,
+      data: items.map((ticket) => serializeAdminSupportTicket(ticket)),
+      total,
+      page,
+      limit,
+    });
+  } catch (error) {
+    next(error);
+  }
+});
+
+router.patch("/tickets/:id", async (request, response, next) => {
+  try {
+    const id = request.params.id;
+    const parsed = supportTicketStatusSchema.safeParse(request.body);
+    if (typeof id !== "string" || !ObjectId.isValid(id) || !parsed.success) {
+      response.status(400).json({ success: false, message: "Invalid support ticket update." });
+      return;
+    }
+
+    const { db } = await getMongoConnection();
+    await ensureSupportTicketIndexes(db);
+    const ticket = await db.collection<SupportTicketDocument>(SUPPORT_TICKET_COLLECTION).findOneAndUpdate(
+      { _id: new ObjectId(id) },
+      { $set: { status: parsed.data.status, updatedAt: new Date() } },
+      { returnDocument: "after" },
+    );
+    if (!ticket) {
+      response.status(404).json({ success: false, message: "Support ticket not found." });
+      return;
+    }
+
+    response.json({ success: true, data: serializeAdminSupportTicket(ticket) });
+  } catch (error) {
+    next(error);
+  }
+});
 
 // Better Auth MongoDB adapter session.userId সাধারণত ObjectId হিসেবে রাখে, তাই উভয় ধরনেই revoke করি।
 export function buildSessionRevocationFilter(userId: string): { userId: { $in: Array<string | ObjectId> } } {
