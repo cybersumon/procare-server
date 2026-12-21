@@ -1,5 +1,7 @@
-import type { Db } from "mongodb";
+import type { Db, Document } from "mongodb";
 import { z } from "zod";
+
+import { REVIEW_COLLECTION } from "./reviews.js";
 
 export const DOCTOR_COLLECTION = "doctor_profiles";
 
@@ -90,6 +92,15 @@ export const publicDoctorQuerySchema = z
     (data) => data.minFee === undefined || data.maxFee === undefined || data.minFee <= data.maxFee,
     { message: "minFee cannot exceed maxFee.", path: ["minFee"] },
   );
+
+export type PublicDoctorSort = "newest" | "fee_asc" | "fee_desc" | "rating_desc";
+
+export function getPublicDoctorSort(sort: PublicDoctorSort): Record<string, 1 | -1> {
+  if (sort === "fee_asc") return { consultationFee: 1, _id: -1 };
+  if (sort === "fee_desc") return { consultationFee: -1, _id: -1 };
+  if (sort === "rating_desc") return { averageRating: -1, reviewCount: -1, _id: -1 };
+  return { _id: -1 };
+}
 
 // Pending বা approved আবেদন থাকলে নতুন করে duplicate আবেদন জমা দেওয়া যাবে না।
 export function canSubmitApplication(existingStatus?: string): boolean {
@@ -184,12 +195,62 @@ export const publicDoctorProjection = {
   experienceYears: 1,
   languages: 1,
   conditionsTreated: 1,
-  averageRating: { $ifNull: ["$averageRating", 0] },
+  averageRating: 1,
   reviewCount: { $ifNull: ["$reviewCount", 0] },
   verifiedBadge: 1,
   createdAt: 1,
   updatedAt: 1,
 };
+
+export function publicDoctorAccountEligibilityStages(): Document[] {
+  return [
+    {
+      $lookup: {
+        from: "user",
+        localField: "userId",
+        foreignField: "_id",
+        as: "account",
+      },
+    },
+    { $unwind: "$account" },
+    {
+      $match: {
+        "account.role": { $in: ["doctor", "operator"] },
+        $or: [
+          { "account.accountStatus": "active" },
+          { "account.accountStatus": { $exists: false } },
+        ],
+      },
+    },
+  ];
+}
+
+// Public rating fields are recalculated from saved reviews to avoid stale or invented scores.
+export function publicDoctorReviewStatsStages(): Document[] {
+  return [
+    {
+      $lookup: {
+        from: REVIEW_COLLECTION,
+        localField: "_id",
+        foreignField: "doctorId",
+        as: "_publicReviews",
+      },
+    },
+    {
+      $addFields: {
+        averageRating: {
+          $cond: [
+            { $gt: [{ $size: "$_publicReviews" }, 0] },
+            { $avg: "$_publicReviews.rating" },
+            null,
+          ],
+        },
+        reviewCount: { $size: "$_publicReviews" },
+      },
+    },
+    { $project: { _publicReviews: 0 } },
+  ];
+}
 
 let indexesPromise: Promise<void> | undefined;
 

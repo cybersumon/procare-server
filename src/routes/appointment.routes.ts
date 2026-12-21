@@ -23,6 +23,14 @@ import {
 } from "../lib/consultation-meetings.js";
 import { DailyProviderError } from "../lib/daily.js";
 import { DOCTOR_COLLECTION } from "../lib/doctor-verification.js";
+import {
+  DuplicateAppointmentReviewError,
+  ReviewAppointmentIncompleteError,
+  ReviewAppointmentNotFoundError,
+  ReviewAppointmentNotOwnedError,
+  reviewSubmissionSchema,
+  submitAppointmentReview,
+} from "../lib/reviews.js";
 import { ensureScheduleIndexes, SCHEDULE_COLLECTION } from "../lib/slots.js";
 import { requireAuth } from "../middleware/auth.middleware.js";
 import { requireRole } from "../middleware/role.middleware.js";
@@ -175,6 +183,50 @@ router.get("/:id", async (request, response, next) => {
       data: isAdmin ? serializeAdminAppointment(appointment) : serializeAppointment(appointment),
     });
   } catch (error) {
+    next(error);
+  }
+});
+
+// Patient identity and doctor identity come from the authenticated user and stored appointment.
+router.post("/:id/review", requireRole("user"), async (request, response, next) => {
+  try {
+    const id = request.params.id;
+    const parsed = reviewSubmissionSchema.safeParse(request.body);
+    const patientId = request.authUser?.id;
+    if (typeof id !== "string" || !ObjectId.isValid(id) || !parsed.success) {
+      response.status(400).json({ success: false, message: "Invalid review request." });
+      return;
+    }
+    if (!patientId || !ObjectId.isValid(patientId)) {
+      response.status(401).json({ success: false, message: "Authentication required." });
+      return;
+    }
+
+    const { db } = await getMongoConnection();
+    const data = await submitAppointmentReview(
+      db,
+      new ObjectId(id),
+      new ObjectId(patientId),
+      parsed.data,
+    );
+    response.status(201).json({ success: true, data });
+  } catch (error) {
+    if (error instanceof ReviewAppointmentNotFoundError) {
+      response.status(404).json({ success: false, message: "Appointment not found." });
+      return;
+    }
+    if (error instanceof ReviewAppointmentNotOwnedError) {
+      response.status(403).json({ success: false, message: "Only the appointment owner can submit a review." });
+      return;
+    }
+    if (error instanceof ReviewAppointmentIncompleteError) {
+      response.status(409).json({ success: false, message: "Only completed appointments can be reviewed." });
+      return;
+    }
+    if (error instanceof DuplicateAppointmentReviewError) {
+      response.status(409).json({ success: false, message: "This appointment has already been reviewed." });
+      return;
+    }
     next(error);
   }
 });

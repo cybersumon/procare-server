@@ -9,9 +9,19 @@ import {
   doctorApplicationSchema,
   doctorProfileUpdateSchema,
   ensureDoctorIndexes,
+  getPublicDoctorSort,
+  publicDoctorAccountEligibilityStages,
   publicDoctorProjection,
   publicDoctorQuerySchema,
+  publicDoctorReviewStatsStages,
 } from "../lib/doctor-verification.js";
+import {
+  ensureReviewIndexes,
+  publicReviewQuerySchema,
+  type PublicReviewDocument,
+  REVIEW_COLLECTION,
+  serializePublicReview,
+} from "../lib/reviews.js";
 import {
   ensureScheduleIndexes,
   getTodayDhakaDate,
@@ -22,13 +32,6 @@ import { requireAuth } from "../middleware/auth.middleware.js";
 import { requireRole } from "../middleware/role.middleware.js";
 
 const router = Router();
-
-function getPublicSort(sort: "newest" | "fee_asc" | "fee_desc" | "rating_desc"): Record<string, 1 | -1> {
-  if (sort === "fee_asc") return { consultationFee: 1, _id: -1 };
-  if (sort === "fee_desc") return { consultationFee: -1, _id: -1 };
-  if (sort === "rating_desc") return { averageRating: -1, reviewCount: -1, _id: -1 };
-  return { _id: -1 };
-}
 
 // কেবল approved, verified ও active ডাক্তারদেরই public directory-তে দেখাই।
 router.get("/", async (request, response, next) => {
@@ -41,29 +44,12 @@ router.get("/", async (request, response, next) => {
 
     const { page, limit, sort } = parsed.data;
     const { db } = await getMongoConnection();
-    await ensureDoctorIndexes(db);
+    await Promise.all([ensureDoctorIndexes(db), ensureReviewIndexes(db)]);
 
     const match = buildPublicDoctorMatch(parsed.data);
     const basePipeline = [
       { $match: match },
-      {
-        $lookup: {
-          from: "user",
-          localField: "userId",
-          foreignField: "_id",
-          as: "account",
-        },
-      },
-      { $unwind: "$account" },
-      {
-        $match: {
-          "account.role": { $in: ["doctor", "operator"] },
-          $or: [
-            { "account.accountStatus": "active" },
-            { "account.accountStatus": { $exists: false } },
-          ],
-        },
-      },
+      ...publicDoctorAccountEligibilityStages(),
     ];
 
     const [items, countResult] = await Promise.all([
@@ -71,7 +57,8 @@ router.get("/", async (request, response, next) => {
         .collection(DOCTOR_COLLECTION)
         .aggregate([
           ...basePipeline,
-          { $sort: getPublicSort(sort) },
+          ...publicDoctorReviewStatsStages(),
+          { $sort: getPublicDoctorSort(sort) },
           { $skip: (page - 1) * limit },
           { $limit: limit },
           { $project: publicDoctorProjection },
@@ -126,6 +113,59 @@ router.get("/me/application", requireAuth, async (request, response, next) => {
   }
 });
 
+// Public feedback exposes only patient-submitted rating text and date for eligible doctors.
+router.get("/:id/reviews", async (request, response, next) => {
+  try {
+    const id = request.params.id;
+    const parsedQuery = publicReviewQuerySchema.safeParse(request.query);
+    if (typeof id !== "string" || !ObjectId.isValid(id) || !parsedQuery.success) {
+      response.status(400).json({ success: false, message: "Invalid doctor review query." });
+      return;
+    }
+
+    const doctorId = new ObjectId(id);
+    const { page, limit } = parsedQuery.data;
+    const { db } = await getMongoConnection();
+    await Promise.all([ensureDoctorIndexes(db), ensureReviewIndexes(db)]);
+
+    const [eligibleDoctor] = await db
+      .collection(DOCTOR_COLLECTION)
+      .aggregate([
+        { $match: { _id: doctorId, verificationStatus: "approved", verifiedBadge: true } },
+        ...publicDoctorAccountEligibilityStages(),
+        { $project: { _id: 1 } },
+      ])
+      .toArray();
+
+    if (!eligibleDoctor) {
+      response.status(404).json({ success: false, message: "Doctor not found." });
+      return;
+    }
+
+    const [reviews, total] = await Promise.all([
+      db
+        .collection(REVIEW_COLLECTION)
+        .find({ doctorId })
+        .sort({ createdAt: -1, _id: -1 })
+        .skip((page - 1) * limit)
+        .limit(limit)
+        .project<PublicReviewDocument>({ rating: 1, feedback: 1, createdAt: 1 })
+        .toArray(),
+      db.collection(REVIEW_COLLECTION).countDocuments({ doctorId }),
+    ]);
+
+    response.json({
+      success: true,
+      data: reviews.map(serializePublicReview),
+      total,
+      page,
+      limit,
+    });
+  } catch (error) {
+    next(error);
+  }
+});
+
 // Public single doctor profile — অযোগ্য বা suspended ডাক্তার 404 পাবে।
 router.get("/:id", async (request, response, next) => {
   try {
@@ -136,7 +176,7 @@ router.get("/:id", async (request, response, next) => {
     }
 
     const { db } = await getMongoConnection();
-    await ensureDoctorIndexes(db);
+    await Promise.all([ensureDoctorIndexes(db), ensureReviewIndexes(db)]);
 
     const [doctor] = await db
       .collection(DOCTOR_COLLECTION)
@@ -148,24 +188,8 @@ router.get("/:id", async (request, response, next) => {
             verifiedBadge: true,
           },
         },
-        {
-          $lookup: {
-            from: "user",
-            localField: "userId",
-            foreignField: "_id",
-            as: "account",
-          },
-        },
-        { $unwind: "$account" },
-        {
-          $match: {
-            "account.role": { $in: ["doctor", "operator"] },
-            $or: [
-              { "account.accountStatus": "active" },
-              { "account.accountStatus": { $exists: false } },
-            ],
-          },
-        },
+        ...publicDoctorAccountEligibilityStages(),
+        ...publicDoctorReviewStatsStages(),
         { $project: publicDoctorProjection },
       ])
       .toArray();
