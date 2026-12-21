@@ -12,6 +12,7 @@ import {
   ensureAppointmentIndexes,
   generateBookingReference,
   HOLD_DURATION_MS,
+  serializeAdminAppointment,
 } from "../lib/appointments.js";
 import { DOCTOR_COLLECTION } from "../lib/doctor-verification.js";
 import { ensureScheduleIndexes, SCHEDULE_COLLECTION } from "../lib/slots.js";
@@ -140,7 +141,10 @@ router.get("/:id", async (request, response, next) => {
       return;
     }
 
-    response.json({ success: true, data: serializeAppointment(appointment) });
+    response.json({
+      success: true,
+      data: isAdmin ? serializeAdminAppointment(appointment) : serializeAppointment(appointment),
+    });
   } catch (error) {
     next(error);
   }

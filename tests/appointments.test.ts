@@ -10,6 +10,7 @@ import {
   createAppointmentSchema,
   doctorAppointmentStatusSchema,
   generateBookingReference,
+  serializeAdminAppointment,
 } from "../src/lib/appointments.js";
 
 test("appointment schemas block client-supplied price and invalid inputs", () => {
@@ -43,6 +44,38 @@ test("appointment status transitions and booking reference generation", () => {
 
   const ref = generateBookingReference();
   assert.match(ref, /^PRC-[0-9A-F]{8}$/);
+});
+
+test("admin appointment serialization keeps booking fields and excludes clinical data", () => {
+  const patientId = "507f1f77bcf86cd799439011";
+  const appointment = {
+    _id: "507f1f77bcf86cd799439012",
+    patientId,
+    doctorId: "507f1f77bcf86cd799439013",
+    doctorUserId: "507f1f77bcf86cd799439014",
+    bookingReference: "PRC-12345678",
+    slotId: "slot-1",
+    startAt: new Date("2026-10-01T10:00:00Z"),
+    fee: 1200,
+    mode: "in_person",
+    status: "confirmed",
+    reason: "Private clinical reason",
+    symptoms: ["Private symptom"],
+    prescriptions: [{ name: "Private medicine" }],
+    notes: "Private note",
+    medicalProfile: { allergies: ["Private allergy"] },
+  };
+
+  const serialized = serializeAdminAppointment(appointment);
+  assert.equal(serialized.bookingReference, appointment.bookingReference);
+  assert.equal(serialized.fee, appointment.fee);
+  assert.equal(serialized.status, appointment.status);
+  assert.equal(serialized.patientId, patientId);
+  assert.equal("reason" in serialized, false);
+  assert.equal("symptoms" in serialized, false);
+  assert.equal("prescriptions" in serialized, false);
+  assert.equal("notes" in serialized, false);
+  assert.equal("medicalProfile" in serialized, false);
 });
 
 test("all /api/appointments routes require JWT authentication", async (context) => {

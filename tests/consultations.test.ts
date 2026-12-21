@@ -6,8 +6,13 @@ import { ObjectId } from "mongodb";
 import app from "../src/index.js";
 import {
   canReadConsultation,
+  canReadSharedConsultation,
+  canReadSharedMedicalProfile,
+  canManageConsultationSharing,
   canWriteConsultation,
+  canAccessAssignedConsultation,
   consultationInputSchema,
+  consultationSharingSchema,
   isConsultationStatusAvailable,
 } from "../src/lib/consultations.js";
 
@@ -30,21 +35,99 @@ test("consultation input is strict and validates private clinical fields", () =>
   );
 });
 
-test("consultation access is limited to the owning patient and assigned doctor", () => {
+test("consultation access is limited to the owning patient and assigned doctor during an active visit", () => {
   const patientId = new ObjectId();
   const doctorUserId = new ObjectId();
-  const appointment = { patientId, doctorUserId };
+  const appointment = { patientId, doctorUserId, status: "in_progress" };
 
   assert.equal(canReadConsultation({ id: String(patientId), role: "user" }, appointment), true);
-  assert.equal(canReadConsultation({ id: String(patientId), role: "operator" }, appointment), true);
   assert.equal(canReadConsultation({ id: String(doctorUserId), role: "doctor" }, appointment), true);
+  assert.equal(canReadConsultation({ id: String(doctorUserId), role: "operator" }, appointment), true);
   assert.equal(canReadConsultation({ id: String(patientId), role: "admin" }, appointment), false);
-  assert.equal(canReadConsultation({ id: String(doctorUserId), role: "operator" }, appointment), false);
   assert.equal(canReadConsultation({ id: String(new ObjectId()), role: "doctor" }, appointment), false);
+  assert.equal(canReadConsultation({ id: String(doctorUserId), role: "doctor" }, { ...appointment, status: "completed" }), false);
 
   assert.equal(canWriteConsultation({ id: String(doctorUserId), role: "doctor" }, appointment), true);
+  assert.equal(canWriteConsultation({ id: String(doctorUserId), role: "operator" }, appointment), true);
   assert.equal(canWriteConsultation({ id: String(patientId), role: "user" }, appointment), false);
-  assert.equal(canWriteConsultation({ id: String(doctorUserId), role: "operator" }, appointment), false);
+  assert.equal(
+    canAccessAssignedConsultation({ id: String(new ObjectId()), role: "operator" }, appointment),
+    false,
+  );
+});
+
+test("consultation sharing defaults to deny and is bound to the owning patient and active appointment", () => {
+  const patientId = new ObjectId();
+  const doctorUserId = new ObjectId();
+  const appointmentId = new ObjectId();
+  const consultationId = new ObjectId();
+  const appointment = {
+    _id: appointmentId,
+    patientId,
+    doctorUserId,
+    status: "confirmed",
+  };
+  const doctor = { id: String(doctorUserId), role: "doctor" as const };
+  const share = {
+    patientId,
+    appointmentId,
+    sharedConsultationIds: [consultationId],
+    shareMedicalProfile: true,
+  };
+
+  assert.equal(canManageConsultationSharing({ id: String(patientId), role: "user" }, appointment), true);
+  assert.equal(canManageConsultationSharing({ id: String(doctorUserId), role: "doctor" }, appointment), false);
+  assert.equal(canManageConsultationSharing({ id: String(new ObjectId()), role: "user" }, appointment), false);
+  assert.equal(canReadSharedConsultation(doctor, appointment, consultationId), false);
+  assert.equal(canReadSharedConsultation(doctor, appointment, consultationId, share), true);
+  assert.equal(canReadSharedConsultation(doctor, appointment, new ObjectId(), share), false);
+  assert.equal(
+    canReadSharedConsultation(doctor, { ...appointment, status: "completed" }, consultationId, share),
+    false,
+  );
+  assert.equal(
+    canReadSharedConsultation(doctor, appointment, consultationId, {
+      ...share,
+      patientId: new ObjectId(),
+    }),
+    false,
+  );
+  assert.equal(
+    canReadSharedConsultation(doctor, { ...appointment, _id: new ObjectId() }, consultationId, share),
+    false,
+  );
+  assert.equal(canReadSharedMedicalProfile(doctor, appointment), false);
+  assert.equal(canReadSharedMedicalProfile(doctor, appointment, share), true);
+  assert.equal(
+    canReadSharedMedicalProfile(doctor, appointment, { ...share, shareMedicalProfile: false }),
+    false,
+  );
+});
+
+test("consultation sharing input rejects duplicate IDs and extra properties", () => {
+  const id = String(new ObjectId());
+  assert.equal(
+    consultationSharingSchema.safeParse({
+      consultationIds: [id],
+      shareMedicalProfile: false,
+    }).success,
+    true,
+  );
+  assert.equal(
+    consultationSharingSchema.safeParse({
+      consultationIds: [id, id],
+      shareMedicalProfile: false,
+    }).success,
+    false,
+  );
+  assert.equal(
+    consultationSharingSchema.safeParse({
+      consultationIds: [],
+      shareMedicalProfile: false,
+      patientId: String(new ObjectId()),
+    }).success,
+    false,
+  );
 });
 
 test("consultation records are unavailable before a visit starts", () => {
@@ -71,6 +154,18 @@ test("consultation endpoints require JWT authentication", async (context) => {
     `${baseUrl}/api/consultations/appointments/507f1f77bcf86cd799439011`,
   );
   assert.equal(getResponse.status, 401);
+  assert.equal(getResponse.headers.get("cache-control"), "private, no-store");
+
+  for (const path of [
+    "/api/consultations/history",
+    "/api/consultations/patients/507f1f77bcf86cd799439011/history",
+    "/api/consultations/appointments/507f1f77bcf86cd799439011/notes",
+    "/api/consultations/appointments/507f1f77bcf86cd799439011/sharing",
+  ]) {
+    const response = await fetch(`${baseUrl}${path}`);
+    assert.equal(response.status, 401);
+    assert.equal(response.headers.get("cache-control"), "private, no-store");
+  }
 
   const putResponse = await fetch(
     `${baseUrl}/api/consultations/appointments/507f1f77bcf86cd799439011`,
@@ -85,4 +180,14 @@ test("consultation endpoints require JWT authentication", async (context) => {
     },
   );
   assert.equal(putResponse.status, 401);
+
+  const sharingResponse = await fetch(
+    `${baseUrl}/api/consultations/appointments/507f1f77bcf86cd799439011/sharing`,
+    {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ consultationIds: [], shareMedicalProfile: false }),
+    },
+  );
+  assert.equal(sharingResponse.status, 401);
 });

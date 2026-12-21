@@ -40,6 +40,40 @@ export const appointmentListQuerySchema = z.object({
   status: z.enum(["pending", "confirmed", "in_progress", "completed", "cancelled"]).optional(),
 });
 
+const adminAppointmentFields = [
+  "bookingReference",
+  "patientId",
+  "doctorId",
+  "doctorUserId",
+  "slotId",
+  "localDate",
+  "start",
+  "end",
+  "startAt",
+  "endAt",
+  "doctorName",
+  "clinic",
+  "fee",
+  "mode",
+  "status",
+  "attendance",
+  "holdExpiresAt",
+  "cancelledAt",
+  "createdAt",
+  "updatedAt",
+] as const;
+
+export function serializeAdminAppointment(doc: Record<string, unknown>) {
+  const result: Record<string, unknown> = { id: String(doc._id) };
+  for (const field of adminAppointmentFields) {
+    if (Object.prototype.hasOwnProperty.call(doc, field)) result[field] = doc[field];
+  }
+  for (const field of ["patientId", "doctorId", "doctorUserId"] as const) {
+    if (doc[field] !== undefined) result[field] = String(doc[field]);
+  }
+  return result;
+}
+
 // কেবল assigned doctor-ই confirmed -> in_progress -> completed ধাপে এগোতে পারবেন; pending -> confirmed কেবল payment-এ হবে।
 export function canDoctorTransitionStatus(
   currentStatus: unknown,
