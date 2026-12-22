@@ -3,12 +3,14 @@ import { once } from "node:events";
 import { test } from "node:test";
 
 import express, { type Request } from "express";
+import cors from "cors";
 import type { Db, Document } from "mongodb";
 
-import app from "../src/index.js";
+import app, { createCorsOptions } from "../src/index.js";
 import { parseRateLimitConfig } from "../src/config/env.js";
 import {
   consumeRateLimit,
+  applyIpRateLimitPolicy,
   createAccountRateLimitPolicy,
   createEmailVerificationRecipientKey,
   createRateLimitMiddleware,
@@ -261,6 +263,84 @@ test("rate limit middleware returns HTTP 429 with Retry-After", async (context) 
   assert.equal(response.status, 429);
   assert.equal(response.headers.get("retry-after"), "23");
   assert.equal(response.headers.get("cache-control"), "no-store");
+});
+
+test("public doctor read limits are IP-scoped and return 429 without trusting spoofed headers", async (context) => {
+  const testApp = express();
+  const observedKeys: string[] = [];
+  const rule = parseRateLimitConfig({}).doctorSearch;
+  const scopes = ["doctor-profile", "doctor-reviews", "doctor-slots"];
+
+  for (const scope of scopes) {
+    testApp.get(`/${scope}`, async (request, response, next) => {
+      try {
+        const allowed = await applyIpRateLimitPolicy(
+          response,
+          request,
+          scope,
+          rule,
+          async (key) => {
+            observedKeys.push(key);
+            return { allowed: false, retryAfterSeconds: 19 };
+          },
+          false,
+        );
+        if (allowed) response.sendStatus(204);
+      } catch (error) {
+        next(error);
+      }
+    });
+  }
+
+  const server = await listen(testApp);
+  context.after(async () => {
+    await new Promise<void>((resolve, reject) =>
+      server.close((error) => (error ? reject(error) : resolve())),
+    );
+  });
+
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  for (const scope of scopes) {
+    const response = await fetch(`http://127.0.0.1:${address.port}/${scope}`, {
+      headers: { "X-Forwarded-For": "203.0.113.99" },
+    });
+    assert.equal(response.status, 429);
+    assert.equal(response.headers.get("retry-after"), "19");
+  }
+
+  assert.equal(observedKeys.length, scopes.length);
+  assert.ok(observedKeys.every((key) => key.includes(":ip:127.0.0.1")));
+  assert.ok(observedKeys.every((key) => !key.includes("203.0.113.99")));
+  assert.equal(new Set(observedKeys).size, scopes.length);
+});
+
+test("CORS exposes Retry-After only to the configured frontend", async (context) => {
+  const allowedOrigin = "https://frontend.example.test";
+  const testApp = express();
+  testApp.use(cors(createCorsOptions(() => allowedOrigin)));
+  testApp.get("/limited", (_request, response) => {
+    response.set("Retry-After", "17").status(429).json({ success: false });
+  });
+  const server = await listen(testApp);
+
+  context.after(async () => {
+    await new Promise<void>((resolve, reject) =>
+      server.close((error) => (error ? reject(error) : resolve())),
+    );
+  });
+
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  const baseUrl = `http://127.0.0.1:${address.port}/limited`;
+  const allowedResponse = await fetch(baseUrl, { headers: { Origin: allowedOrigin } });
+  assert.equal(allowedResponse.headers.get("access-control-allow-origin"), allowedOrigin);
+  assert.equal(allowedResponse.headers.get("access-control-expose-headers"), "Retry-After");
+
+  const rejectedResponse = await fetch(baseUrl, {
+    headers: { Origin: "https://untrusted.example.test" },
+  });
+  assert.equal(rejectedResponse.headers.get("access-control-allow-origin"), null);
 });
 
 test("health and SSLCommerz callbacks remain outside the feature rate limits", async (context) => {

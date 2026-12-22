@@ -118,6 +118,7 @@ test("protected payment endpoints require JWT authentication", async (context) =
   ]) {
     const response = await fetch(`${baseUrl}${path}`, { method });
     assert.equal(response.status, 401);
+    assert.equal(response.headers.get("cache-control"), "private, no-store");
   }
 
   for (const path of ["/api/payments/success", "/api/payments/ipn", "/api/payments/fail", "/api/payments/cancel"]) {
@@ -127,5 +128,6 @@ test("protected payment endpoints require JWT authentication", async (context) =
       body: "{}",
     });
     assert.equal(response.status, 400);
+    assert.notEqual(response.headers.get("cache-control"), "private, no-store");
   }
 });

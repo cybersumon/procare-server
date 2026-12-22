@@ -105,5 +105,6 @@ test("all /api/appointments routes require JWT authentication", async (context) 
   ]) {
     const response = await fetch(`${baseUrl}${path}`, { method });
     assert.equal(response.status, 401);
+    assert.equal(response.headers.get("cache-control"), "private, no-store");
   }
 });

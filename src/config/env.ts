@@ -357,6 +357,7 @@ export function getRateLimitConfig(): RateLimitConfig {
 
 const demoSeedConfigSchema = z.object({
   DEMO_MONGODB_URI: z.string().trim().regex(/^mongodb(?:\+srv)?:\/\//),
+  DEMO_MONGODB_ALLOWED_HOST: z.string().trim().min(1).max(253),
   DEMO_MONGODB_DB_NAME: z.literal("procare_demo"),
   DEMO_BETTER_AUTH_SECRET: z.string().min(32),
   DEMO_BETTER_AUTH_URL: z.url(),
@@ -395,13 +396,27 @@ export function parseDemoSeedConfig(
     throw new Error("Demo seeding is disabled when NODE_ENV is production.");
   }
 
-  const targetHost = new URL(parsed.data.DEMO_MONGODB_URI).hostname
-    .replace(/^\[|\]$/g, "")
-    .toLowerCase();
-  const isLoopback = targetHost === "localhost" || targetHost === "127.0.0.1" || targetHost === "::1";
+  let targetUrl: URL;
+  try {
+    targetUrl = new URL(parsed.data.DEMO_MONGODB_URI);
+  } catch {
+    throw new Error("Demo MongoDB URI is invalid.");
+  }
+
+  const normalizeHost = (host: string) =>
+    host.replace(/^\[|\]$/g, "").replace(/\.$/, "").toLowerCase();
+  const targetHost = normalizeHost(targetUrl.hostname);
+  const approvedHost = normalizeHost(parsed.data.DEMO_MONGODB_ALLOWED_HOST);
+  if (targetUrl.pathname !== "/procare_demo") {
+    throw new Error("Demo MongoDB URI must explicitly include the procare_demo database path.");
+  }
+
   const looksLikeProduction = /(^|[.-])(prod|production)([.-]|$)/.test(targetHost);
-  if (looksLikeProduction || (!isLoopback && !targetHost.includes("demo"))) {
-    throw new Error("Demo MongoDB target must be an isolated demo host.");
+  if (looksLikeProduction) {
+    throw new Error("Demo seeding is disabled for production-looking MongoDB hosts.");
+  }
+  if (targetHost !== approvedHost) {
+    throw new Error("Demo MongoDB host does not match the exact approved host.");
   }
 
   return {

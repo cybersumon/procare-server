@@ -1,4 +1,4 @@
-import { Router, type Response } from "express";
+import { Router, type RequestHandler, type Response } from "express";
 import { ObjectId } from "mongodb";
 
 import { getMongoConnection } from "../config/database.js";
@@ -47,7 +47,16 @@ import { requireAuth } from "../middleware/auth.middleware.js";
 import { requireRole } from "../middleware/role.middleware.js";
 
 const router = Router();
-router.use(requireAuth);
+const privateNoStore: RequestHandler = (_request, response, next) => {
+  response.set({
+    "Cache-Control": "private, no-store",
+    Pragma: "no-cache",
+    Vary: "Authorization",
+  });
+  next();
+};
+
+router.use(privateNoStore, requireAuth);
 
 function handleMeetingClosureError(error: unknown, response: Response): boolean {
   if (

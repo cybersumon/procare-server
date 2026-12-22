@@ -8,10 +8,16 @@ send email, create payment results, or contact external providers.
 
 Set the `DEMO_*` values from `.env.example` in the isolated demo environment:
 
-- `DEMO_MONGODB_URI` must point to a dedicated local database or a host whose
-  name includes `demo`. Production-looking hosts and `NODE_ENV=production` are
-  rejected.
+- `DEMO_MONGODB_URI` must use the exact `/procare_demo` database path and point
+  to the isolated demo database.
+- `DEMO_MONGODB_ALLOWED_HOST` must contain the exact approved hostname from the
+  isolated demo environment. The seeder rejects missing or mismatched hosts;
+  hostname substrings are not treated as proof of isolation.
 - `DEMO_MONGODB_DB_NAME` must remain `procare_demo`.
+- Use a dedicated MongoDB database user with only `readWrite` access to
+  `procare_demo`. Do not use credentials with cluster-wide or
+  `readWriteAnyDatabase` permissions. The seeder cannot verify database-user
+  privileges, so configure and review these permissions in MongoDB separately.
 - Set the demo Better Auth secret and URL to values used by the isolated demo
   server. Supply the four demo password values and the exact demo Admin email.
 - Never copy production credentials or patient information into this database.

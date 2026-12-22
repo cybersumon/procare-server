@@ -18,6 +18,7 @@ import { parseDemoSeedConfig } from "../src/config/env.js";
 function validDemoEnvironment(): Record<string, string> {
   return {
     DEMO_MONGODB_URI: "mongodb://localhost:27017/procare_demo",
+    DEMO_MONGODB_ALLOWED_HOST: "localhost",
     DEMO_MONGODB_DB_NAME: "procare_demo",
     DEMO_BETTER_AUTH_SECRET: "a".repeat(32),
     DEMO_BETTER_AUTH_URL: "http://localhost:5000",
@@ -88,14 +89,32 @@ test("demo target validation rejects production and non-demo remote hosts", () =
   const unrelatedRemoteEnvironment = {
     ...validDemoEnvironment(),
     DEMO_MONGODB_URI: "mongodb+srv://user:password@cluster.example.net/app",
+    DEMO_MONGODB_ALLOWED_HOST: "cluster.example.net",
   };
-  assert.throws(() => parseDemoSeedConfig(unrelatedRemoteEnvironment), /demo host/i);
+  assert.throws(() => parseDemoSeedConfig(unrelatedRemoteEnvironment), /procare_demo database path/i);
 
   const demoRemoteEnvironment = {
     ...validDemoEnvironment(),
-    DEMO_MONGODB_URI: "mongodb+srv://user:password@cluster-demo.example.net/app",
+    DEMO_MONGODB_URI: "mongodb+srv://user:password@cluster-demo.example.net/procare_demo",
+    DEMO_MONGODB_ALLOWED_HOST: "cluster-demo.example.net",
   };
   assert.equal(parseDemoSeedConfig(demoRemoteEnvironment).databaseName, "procare_demo");
+
+  const unapprovedRemoteEnvironment = {
+    ...demoRemoteEnvironment,
+    DEMO_MONGODB_ALLOWED_HOST: "other-demo.example.net",
+  };
+  assert.throws(() => parseDemoSeedConfig(unapprovedRemoteEnvironment), /exact approved host/i);
+
+  const ambiguousEnvironment = {
+    ...validDemoEnvironment(),
+    DEMO_MONGODB_URI: "mongodb://localhost:27017/",
+  };
+  assert.throws(() => parseDemoSeedConfig(ambiguousEnvironment), /procare_demo database path/i);
+
+  const missingApprovedHost = { ...validDemoEnvironment() };
+  delete missingApprovedHost.DEMO_MONGODB_ALLOWED_HOST;
+  assert.throws(() => parseDemoSeedConfig(missingApprovedHost), /DEMO_MONGODB_ALLOWED_HOST/i);
 });
 
 test("demo identity references and account counts are deterministic", () => {

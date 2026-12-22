@@ -1,4 +1,4 @@
-import { Router, type Request, type Response } from "express";
+import { Router, type Request, type RequestHandler, type Response } from "express";
 import { ObjectId, type Document } from "mongodb";
 
 import { getMongoConnection } from "../config/database.js";
@@ -31,6 +31,14 @@ import { requireAuth } from "../middleware/auth.middleware.js";
 import { requireRole } from "../middleware/role.middleware.js";
 
 const router = Router();
+const privateNoStore: RequestHandler = (_request, response, next) => {
+  response.set({
+    "Cache-Control": "private, no-store",
+    Pragma: "no-cache",
+    Vary: "Authorization",
+  });
+  next();
+};
 
 class PaymentInitiationConflictError extends Error {
   constructor() {
@@ -422,6 +430,7 @@ async function processFailureOrCancel(tranId: string, kind: "failed" | "cancelle
 // Pending appointment-এর জন্য server-calculated amount ও currency দিয়ে SSLCommerz checkout শুরু করি।
 router.post(
   "/init",
+  privateNoStore,
   requireAuth,
   requireRole("user", "doctor", "operator"),
   async (request, response, next) => {
@@ -752,7 +761,7 @@ router.post("/cancel", async (request, response, next) => {
 });
 
 // Patient-এর নিজের payment history।
-router.get("/me", requireAuth, async (request, response, next) => {
+router.get("/me", privateNoStore, requireAuth, async (request, response, next) => {
   try {
     const parsed = paymentListQuerySchema.safeParse(request.query);
     if (!parsed.success) {
@@ -796,7 +805,7 @@ router.get("/me", requireAuth, async (request, response, next) => {
 });
 
 // /success, /fail বা /cancel পেজ থেকে server-side verified payment ও appointment status পড়া।
-router.get("/status/:tranId", requireAuth, async (request, response, next) => {
+router.get("/status/:tranId", privateNoStore, requireAuth, async (request, response, next) => {
   try {
     const tranId = request.params.tranId;
     if (typeof tranId !== "string" || !tranId.trim()) {
@@ -843,7 +852,11 @@ router.get("/status/:tranId", requireAuth, async (request, response, next) => {
   }
 });
 
-router.get("/appointments/:appointmentId/receipt", requireAuth, async (request, response, next) => {
+router.get(
+  "/appointments/:appointmentId/receipt",
+  privateNoStore,
+  requireAuth,
+  async (request, response, next) => {
   try {
     const appointmentId = request.params.appointmentId;
     const actorId = request.authUser?.id;
@@ -878,7 +891,8 @@ router.get("/appointments/:appointmentId/receipt", requireAuth, async (request, 
       appointmentId: appointmentObjectId,
       patientId,
       paymentStatus: "paid",
-    });
+      },
+    );
     if (!payment) {
       response.status(409).json({ success: false, message: "A verified paid transaction is required for a receipt." });
       return;
@@ -931,6 +945,7 @@ router.get("/appointments/:appointmentId/receipt", requireAuth, async (request, 
 // Admin reconciliation queue (late বা expired hold payment যাচাইয়ের জন্য; কোনো clinical detail নেই)।
 router.get(
   "/admin/reconciliation",
+  privateNoStore,
   requireAuth,
   requireRole("admin"),
   async (request, response, next) => {

@@ -299,6 +299,21 @@ export function applyRateLimitPolicy(
   });
 }
 
+export function applyIpRateLimitPolicy(
+  response: Response,
+  request: Pick<Request, "headers" | "socket">,
+  scope: string,
+  rule: RateLimitRule,
+  consume: RateLimitConsumer = consumeFromMongo,
+  isVercelRuntime = process.env.VERCEL === "1",
+): Promise<boolean> {
+  return applyRateLimitPolicy(
+    response,
+    createIpRateLimitPolicy(request, scope, rule, isVercelRuntime),
+    consume,
+  );
+}
+
 export function createRateLimitMiddleware(
   resolvePolicy: RateLimitPolicyResolver,
   consume: RateLimitConsumer = consumeFromMongo,

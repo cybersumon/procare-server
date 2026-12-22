@@ -1,4 +1,4 @@
-import { Router } from "express";
+import { Router, type Request, type Response } from "express";
 import { ObjectId } from "mongodb";
 
 import { getMongoConnection } from "../config/database.js";
@@ -27,14 +27,26 @@ import {
   slotDateQuerySchema,
 } from "../lib/slots.js";
 import {
-  applyRateLimitPolicy,
-  createIpRateLimitPolicy,
+  applyIpRateLimitPolicy,
   getConfiguredRateLimitConfig,
 } from "../lib/rate-limits.js";
 import { requireAuth } from "../middleware/auth.middleware.js";
 import { requireRole } from "../middleware/role.middleware.js";
 
 const router = Router();
+
+async function applyPublicDoctorRateLimit(
+  request: Request,
+  response: Response,
+  scope: string,
+): Promise<boolean> {
+  return applyIpRateLimitPolicy(
+    response,
+    request,
+    scope,
+    getConfiguredRateLimitConfig().doctorSearch,
+  );
+}
 
 // কেবল approved, verified ও active ডাক্তারদেরই public directory-তে দেখাই।
 router.get("/", async (request, response, next) => {
@@ -45,10 +57,10 @@ router.get("/", async (request, response, next) => {
       return;
     }
 
-    const rateLimitConfig = getConfiguredRateLimitConfig();
-    const rateLimitAllowed = await applyRateLimitPolicy(
+    const rateLimitAllowed = await applyPublicDoctorRateLimit(
+      request,
       response,
-      createIpRateLimitPolicy(request, "doctor-search", rateLimitConfig.doctorSearch),
+      "doctor-search",
     );
     if (!rateLimitAllowed) return;
 
@@ -115,6 +127,7 @@ router.get("/:id/reviews", async (request, response, next) => {
       response.status(400).json({ success: false, message: "Invalid doctor review query." });
       return;
     }
+    if (!(await applyPublicDoctorRateLimit(request, response, "doctor-reviews"))) return;
 
     const doctorId = new ObjectId(id);
     const { page, limit } = parsedQuery.data;
@@ -167,6 +180,7 @@ router.get("/:id", async (request, response, next) => {
       response.status(400).json({ success: false, message: "Invalid doctor ID." });
       return;
     }
+    if (!(await applyPublicDoctorRateLimit(request, response, "doctor-profile"))) return;
 
     const { db } = await getMongoConnection();
     await Promise.all([ensureDoctorIndexes(db), ensureReviewIndexes(db)]);
@@ -207,6 +221,7 @@ router.get("/:id/slots", async (request, response, next) => {
       response.status(400).json({ success: false, message: "Invalid doctor slot query." });
       return;
     }
+    if (!(await applyPublicDoctorRateLimit(request, response, "doctor-slots"))) return;
 
     const doctorObjectId = new ObjectId(id);
     const { db } = await getMongoConnection();

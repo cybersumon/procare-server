@@ -1,5 +1,5 @@
 import express from "express";
-import cors from "cors";
+import cors, { type CorsOptions } from "cors";
 import { toNodeHandler } from "better-auth/node";
 
 import { getAuth } from "./lib/auth.js";
@@ -25,9 +25,10 @@ const app = express();
 // Express server information গোপন রাখা
 app.disable("x-powered-by");
 
-// CORS Configuration
-app.use(
-  cors({
+export function createCorsOptions(
+  getClientUrl: () => string = () => getAuthConfig().CLIENT_URL,
+): CorsOptions {
+  return {
     origin: (origin, callback) => {
       if (!origin) {
         callback(null, true);
@@ -35,9 +36,7 @@ app.use(
       }
 
       try {
-        const { CLIENT_URL } = getAuthConfig();
-
-        callback(null, origin === CLIENT_URL);
+        callback(null, origin === getClientUrl());
       } catch {
         callback(null, false);
       }
@@ -45,8 +44,12 @@ app.use(
     credentials: true,
     methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allowedHeaders: ["Content-Type", "Authorization", "Idempotency-Key"],
-  }),
-);
+    exposedHeaders: ["Retry-After"],
+  };
+}
+
+// CORS Configuration
+app.use(cors(createCorsOptions()));
 
 // Better Auth Routes
 // express.json() এর আগে এই route রাখতে হবে
