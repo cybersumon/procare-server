@@ -272,6 +272,8 @@ const rateLimitConfigSchema = z.object({
   RATE_LIMIT_PASSWORD_RESET_WINDOW_SECONDS: z.coerce.number().int().min(1).max(86400).default(900),
   RATE_LIMIT_PASSWORD_RESET_RECIPIENT_MAX: z.coerce.number().int().min(1).max(10000).default(3),
   RATE_LIMIT_PASSWORD_RESET_RECIPIENT_WINDOW_SECONDS: z.coerce.number().int().min(1).max(86400).default(900),
+  RATE_LIMIT_CHANGE_PASSWORD_MAX: z.coerce.number().int().min(1).max(10000).default(5),
+  RATE_LIMIT_CHANGE_PASSWORD_WINDOW_SECONDS: z.coerce.number().int().min(1).max(86400).default(60),
   RATE_LIMIT_VERIFICATION_RESEND_MAX: z.coerce.number().int().min(1).max(10000).default(3),
   RATE_LIMIT_VERIFICATION_RESEND_WINDOW_SECONDS: z.coerce.number().int().min(1).max(86400).default(900),
   RATE_LIMIT_DOCTOR_SEARCH_MAX: z.coerce.number().int().min(1).max(10000).default(60),
@@ -287,6 +289,7 @@ export interface RateLimitConfig {
   login: { max: number; windowSeconds: number };
   registration: { max: number; windowSeconds: number };
   passwordReset: { max: number; windowSeconds: number };
+  changePassword: { max: number; windowSeconds: number };
   passwordResetRecipient: { max: number; windowSeconds: number };
   verificationResend: { max: number; windowSeconds: number };
   doctorSearch: { max: number; windowSeconds: number };
@@ -319,6 +322,10 @@ export function parseRateLimitConfig(
     passwordReset: {
       max: result.data.RATE_LIMIT_PASSWORD_RESET_MAX,
       windowSeconds: result.data.RATE_LIMIT_PASSWORD_RESET_WINDOW_SECONDS,
+    },
+    changePassword: {
+      max: result.data.RATE_LIMIT_CHANGE_PASSWORD_MAX,
+      windowSeconds: result.data.RATE_LIMIT_CHANGE_PASSWORD_WINDOW_SECONDS,
     },
     passwordResetRecipient: {
       max: result.data.RATE_LIMIT_PASSWORD_RESET_RECIPIENT_MAX,

@@ -254,6 +254,7 @@ export function resolveAuthRateLimitPolicy(
     "POST /sign-in/email": { name: "login", rule: config.login },
     "POST /sign-up/email": { name: "registration", rule: config.registration },
     "POST /request-password-reset": { name: "password-reset", rule: config.passwordReset },
+    "POST /change-password": { name: "change-password", rule: config.changePassword },
     "POST /send-verification-email": {
       name: "verification-resend",
       rule: config.verificationResend,

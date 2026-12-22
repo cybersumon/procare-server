@@ -107,6 +107,7 @@ test("rate limit configuration applies the required defaults and validates overr
   assert.deepEqual(defaults.login, { max: 5, windowSeconds: 60 });
   assert.deepEqual(defaults.registration, { max: 5, windowSeconds: 900 });
   assert.deepEqual(defaults.passwordReset, { max: 3, windowSeconds: 900 });
+  assert.deepEqual(defaults.changePassword, { max: 5, windowSeconds: 60 });
   assert.deepEqual(defaults.verificationResend, { max: 3, windowSeconds: 900 });
   assert.deepEqual(defaults.doctorSearch, { max: 60, windowSeconds: 60 });
   assert.deepEqual(defaults.contactTicket, { max: 5, windowSeconds: 900 });
@@ -215,10 +216,17 @@ test("auth policies isolate strict endpoints while retaining the OAuth callback 
     "203.0.113.25",
     config,
   );
+  const changePassword = resolveAuthRateLimitPolicy(
+    "POST",
+    "/change-password",
+    "203.0.113.25",
+    config,
+  );
 
   assert.deepEqual(login.rule, { max: 5, windowSeconds: 60 });
   assert.deepEqual(registration.rule, { max: 5, windowSeconds: 900 });
   assert.deepEqual(reset.rule, { max: 3, windowSeconds: 900 });
+  assert.deepEqual(changePassword.rule, { max: 5, windowSeconds: 60 });
   assert.deepEqual(resend.rule, { max: 3, windowSeconds: 900 });
   assert.deepEqual(oauthCallback.rule, { max: 100, windowSeconds: 10 });
   assert.notEqual(login.key, registration.key);

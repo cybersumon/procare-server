@@ -1,5 +1,14 @@
-import { betterAuth } from "better-auth";
+import {
+  betterAuth,
+  type Account,
+  type GenericEndpointContext,
+} from "better-auth";
 import { mongodbAdapter } from "better-auth/adapters/mongodb";
+import {
+  APIError,
+  createAuthMiddleware,
+  getAuthoritativeSessionFromCtx,
+} from "better-auth/api";
 import { jwt } from "better-auth/plugins";
 import { ObjectId, type Db } from "mongodb";
 
@@ -169,6 +178,122 @@ export function createPasswordResetEmailAndPasswordOptions(
   };
 }
 
+interface PasswordChangeUserAdapter {
+  getTokenVersion(userId: string): Promise<unknown>;
+  setTokenVersion(userId: string, tokenVersion: number): Promise<boolean>;
+}
+
+export async function incrementPasswordChangeTokenVersion(
+  accountUpdate: { password?: unknown },
+  path: string | undefined,
+  userId: string | undefined,
+  adapter: PasswordChangeUserAdapter | undefined,
+): Promise<void> {
+  if (path !== "/change-password" || typeof accountUpdate.password !== "string") {
+    return;
+  }
+  if (!userId || !adapter) {
+    throw new Error("Password change account update has no authenticated user adapter.");
+  }
+
+  const storedVersion = await adapter.getTokenVersion(userId);
+  const currentVersion = storedVersion === undefined ? 0 : storedVersion;
+  if (
+    typeof currentVersion !== "number" ||
+    !Number.isSafeInteger(currentVersion) ||
+    currentVersion < 0
+  ) {
+    throw new Error("Password change token version is invalid.");
+  }
+  const nextVersion = currentVersion + 1;
+  if (!Number.isSafeInteger(nextVersion)) {
+    throw new Error("Password change token version exceeds the safe integer range.");
+  }
+
+  if (!(await adapter.setTokenVersion(userId, nextVersion))) {
+    throw new Error("Password change token version could not be updated.");
+  }
+}
+
+export function createPasswordChangeAccountUpdateHook() {
+  return async (
+    accountUpdate: Partial<Account> & Record<string, unknown>,
+    context: GenericEndpointContext | null,
+  ): Promise<void> => {
+    const internalAdapter = context?.context.internalAdapter;
+    const adapter: PasswordChangeUserAdapter | undefined = internalAdapter
+      ? {
+          getTokenVersion: async (userId) => {
+            const user = await internalAdapter.findUserById(userId);
+            return user && "tokenVersion" in user ? user.tokenVersion : undefined;
+          },
+          setTokenVersion: async (userId, tokenVersion) => {
+            const user = await internalAdapter.updateUser(userId, { tokenVersion });
+            return Boolean(user);
+          },
+        }
+      : undefined;
+
+    await incrementPasswordChangeTokenVersion(
+      accountUpdate,
+      context?.path,
+      context?.context.session?.user?.id,
+      adapter,
+    );
+  };
+}
+
+export function forceOtherSessionRevocation(
+  body: Record<string, unknown>,
+): Record<string, unknown> & { revokeOtherSessions: true } {
+  return { ...body, revokeOtherSessions: true };
+}
+
+export function createPasswordChangeSecurityPlugin(db: Db) {
+  return {
+    id: "procare-password-change-security",
+    hooks: {
+      before: [
+        {
+          matcher: (context: { path?: string }) =>
+            context.path === "/change-password",
+          handler: createAuthMiddleware(async (context) => {
+            const session = await getAuthoritativeSessionFromCtx(context);
+            if (!session?.session) return;
+
+            const userId = session.user.id;
+            if (!ObjectId.isValid(userId)) {
+              throw APIError.fromStatus("UNAUTHORIZED", {
+                message: "Authenticated account could not be verified.",
+              });
+            }
+
+            const user = await db.collection("user").findOne(
+              { _id: new ObjectId(userId) },
+              { projection: { accountStatus: 1, emailVerified: 1 } },
+            );
+            if (!canCreateAuthenticatedSession(user)) {
+              throw APIError.fromStatus("FORBIDDEN", {
+                message: "An active verified account is required.",
+              });
+            }
+
+            if (
+              context.body &&
+              typeof context.body === "object" &&
+              !Array.isArray(context.body)
+            ) {
+              context.body = forceOtherSessionRevocation(
+                context.body as Record<string, unknown>,
+              );
+            }
+          }),
+        },
+      ],
+    },
+  };
+}
+
 // Better Auth instance তৈরি করার function
 async function createAuth() {
   const config = getAuthConfig();
@@ -211,6 +336,11 @@ async function createAuth() {
     }),
 
     databaseHooks: {
+      account: {
+        update: {
+          before: createPasswordChangeAccountUpdateHook(),
+        },
+      },
       session: {
         create: {
           before: async (session, ctx) => {
@@ -295,6 +425,7 @@ async function createAuth() {
           }),
         },
       }),
+      createPasswordChangeSecurityPlugin(db),
     ],
   });
 }

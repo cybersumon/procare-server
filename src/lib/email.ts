@@ -115,9 +115,14 @@ export function createTrustedEmailVerificationUrl(
   const callbackValue = verificationUrl.searchParams.get("callbackURL");
   if (callbackValue) {
     const callbackUrl = new URL(callbackValue, trustedClient.origin);
-    if (callbackUrl.origin !== trustedClient.origin) {
+    if (
+      callbackUrl.origin !== trustedClient.origin ||
+      callbackUrl.username ||
+      callbackUrl.password
+    ) {
       throw new Error("Email verification callback URL is not trusted.");
     }
+    verificationUrl.searchParams.set("callbackURL", callbackUrl.toString());
   } else {
     verificationUrl.searchParams.set("callbackURL", trustedClient.origin);
   }

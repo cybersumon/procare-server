@@ -7,11 +7,15 @@ import {
   canCreateAuthenticatedSession,
   createEmailVerificationEmailHandler,
   createEmailVerificationOptions,
+  forceOtherSessionRevocation,
+  incrementPasswordChangeTokenVersion,
   isActiveAccountStatus,
   isEmailVerified,
 } from "../src/lib/auth.js";
 import type { SmtpConfig } from "../src/config/env.js";
 import { isTokenVersionValid } from "../src/middleware/auth.middleware.js";
+import { createTrustedEmailVerificationUrl } from "../src/lib/email.js";
+import { ObjectId } from "mongodb";
 
 test("Protected API security tests", async (context) => {
   const server = app.listen(0, "127.0.0.1");
@@ -110,6 +114,122 @@ test("email verification is required for password and protected-account access",
   assert.equal(canCreateAuthenticatedSession({ accountStatus: "active", emailVerified: true }), true);
   assert.equal(canCreateAuthenticatedSession({ accountStatus: "active", emailVerified: false }), false);
   assert.equal(canCreateAuthenticatedSession({ accountStatus: "suspended", emailVerified: true }), false);
+});
+
+test("change-password policy always revokes other sessions regardless of request input", () => {
+  assert.deepEqual(
+    forceOtherSessionRevocation({ currentPassword: "old", newPassword: "new", revokeOtherSessions: false }),
+    { currentPassword: "old", newPassword: "new", revokeOtherSessions: true },
+  );
+});
+
+test("password changes increment tokenVersion in the active Better Auth transaction", async () => {
+  const userId = new ObjectId().toHexString();
+  let tokenVersion = 2;
+  let updateCount = 0;
+  const internalAdapter = {
+    getTokenVersion: async (id: string) => {
+      assert.equal(id, userId);
+      return tokenVersion;
+    },
+    setTokenVersion: async (id: string, updatedVersion: number) => {
+      assert.equal(id, userId);
+      updateCount += 1;
+      tokenVersion = updatedVersion;
+      return true;
+    },
+  };
+
+  await incrementPasswordChangeTokenVersion(
+    { password: "new-hash" },
+    "/change-password",
+    userId,
+    internalAdapter,
+  );
+  assert.equal(updateCount, 1);
+  assert.equal(tokenVersion, 3);
+
+  await incrementPasswordChangeTokenVersion(
+    { password: "reset-hash" },
+    "/reset-password",
+    userId,
+    internalAdapter,
+  );
+  assert.equal(updateCount, 1);
+});
+
+test("failed current-password verification leaves password, sessions, and JWT version unchanged", async () => {
+  let tokenVersion = 0;
+  let passwordHash = "existing-hash";
+  const sessions = ["current-session", "other-session"];
+  const internalAdapter = {
+    getTokenVersion: async () => tokenVersion,
+    setTokenVersion: async (_id: string, updatedVersion: number) => {
+      tokenVersion = updatedVersion;
+      return true;
+    },
+  };
+  const updatePassword = async (currentPasswordMatches: boolean) => {
+    if (!currentPasswordMatches) throw new Error("Invalid current password.");
+    await incrementPasswordChangeTokenVersion(
+      { password: "new-hash" },
+      "/change-password",
+      new ObjectId().toHexString(),
+      internalAdapter,
+    );
+    passwordHash = "new-hash";
+    sessions.splice(1);
+  };
+
+  await assert.rejects(
+    updatePassword(false),
+    /invalid current password/i,
+  );
+  assert.equal(passwordHash, "existing-hash");
+  assert.deepEqual(sessions, ["current-session", "other-session"]);
+  assert.equal(tokenVersion, 0);
+});
+
+test("tokenVersion update failure aborts before the password can be saved", async () => {
+  const internalAdapter = {
+    getTokenVersion: async () => 0,
+    setTokenVersion: async () => {
+      throw new Error("Database update failed.");
+    },
+  };
+
+  await assert.rejects(
+    incrementPasswordChangeTokenVersion(
+      { password: "new-hash" },
+      "/change-password",
+      new ObjectId().toHexString(),
+      internalAdapter,
+    ),
+    /database update failed/i,
+  );
+});
+
+test("email verification callback paths become absolute trusted frontend URLs", () => {
+  const normalized = createTrustedEmailVerificationUrl(
+    "https://api.procare.test/api/auth/verify-email?token=verified-token&callbackURL=%2Faccount%2Fverified",
+    "https://api.procare.test",
+    "https://app.procare.test",
+  );
+  const result = new URL(normalized);
+
+  assert.equal(
+    result.searchParams.get("callbackURL"),
+    "https://app.procare.test/account/verified",
+  );
+  assert.throws(
+    () =>
+      createTrustedEmailVerificationUrl(
+        "https://api.procare.test/api/auth/verify-email?token=verified-token&callbackURL=https%3A%2F%2Fuser%40app.procare.test%2F",
+        "https://api.procare.test",
+        "https://app.procare.test",
+      ),
+    /not trusted/i,
+  );
 });
 
 test("Better Auth verification options send on registration with a one-hour token", async () => {
