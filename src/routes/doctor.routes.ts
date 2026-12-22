@@ -26,6 +26,11 @@ import {
   listPublicAvailableSlots,
   slotDateQuerySchema,
 } from "../lib/slots.js";
+import {
+  applyRateLimitPolicy,
+  createIpRateLimitPolicy,
+  getConfiguredRateLimitConfig,
+} from "../lib/rate-limits.js";
 import { requireAuth } from "../middleware/auth.middleware.js";
 import { requireRole } from "../middleware/role.middleware.js";
 
@@ -39,6 +44,13 @@ router.get("/", async (request, response, next) => {
       response.status(400).json({ success: false, message: "Invalid doctor query." });
       return;
     }
+
+    const rateLimitConfig = getConfiguredRateLimitConfig();
+    const rateLimitAllowed = await applyRateLimitPolicy(
+      response,
+      createIpRateLimitPolicy(request, "doctor-search", rateLimitConfig.doctorSearch),
+    );
+    if (!rateLimitAllowed) return;
 
     const { page, limit } = parsed.data;
     const { db } = await getMongoConnection();

@@ -4,6 +4,7 @@ import { toNodeHandler } from "better-auth/node";
 
 import { getAuth } from "./lib/auth.js";
 import { getAuthConfig } from "./config/env.js";
+import { createAuthRateLimitMiddleware } from "./lib/rate-limits.js";
 
 import userRoutes from "./routes/user.routes.js";
 import adminRoutes from "./routes/admin.routes.js";
@@ -47,6 +48,7 @@ app.use(
 
 // Better Auth Routes
 // express.json() এর আগে এই route রাখতে হবে
+app.use("/api/auth", createAuthRateLimitMiddleware());
 app.all("/api/auth/*splat", async (request, response, next) => {
   try {
     const auth = await getAuth();

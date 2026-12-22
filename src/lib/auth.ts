@@ -31,6 +31,11 @@ async function createAuth() {
 
     basePath: "/api/auth",
 
+    // duplicate limiter এড়িয়ে Express-এর shared Mongo limiter ব্যবহার করি।
+    rateLimit: {
+      enabled: false,
+    },
+
     // MongoDB Adapter
     database: mongodbAdapter(db, {
       client,

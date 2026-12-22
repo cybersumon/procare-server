@@ -15,6 +15,11 @@ import {
   normalizePatientMedicalProfile,
   patientMedicalProfilePatchSchema,
 } from "../lib/patient-medical-profile.js";
+import {
+  createAccountRateLimitPolicy,
+  createRateLimitMiddleware,
+  getConfiguredRateLimitConfig,
+} from "../lib/rate-limits.js";
 import { serializeUserProfile, userProfilePatchSchema } from "../lib/user-profile.js";
 import { requireAuth } from "../middleware/auth.middleware.js";
 import { requireRole } from "../middleware/role.middleware.js";
@@ -28,6 +33,14 @@ const privateNoStore: RequestHandler = (_request, response, next) => {
   });
   next();
 };
+
+const avatarRateLimit = createRateLimitMiddleware((request) =>
+  createAccountRateLimitPolicy(
+    request.authUser?.id,
+    "avatar-upload",
+    getConfiguredRateLimitConfig().avatarUpload,
+  ),
+);
 
 router.get(
   "/me/profile",
@@ -193,6 +206,7 @@ router.post(
   "/me/avatar",
   privateNoStore,
   requireAuth,
+  avatarRateLimit,
   express.raw({ type: "*/*", limit: MAX_AVATAR_BYTES }),
   uploadAvatarHandler,
   avatarBodyErrorHandler,

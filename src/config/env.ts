@@ -179,3 +179,83 @@ export function getGeminiConfig(): GeminiConfig {
     globalDailyLimit: result.data.GEMINI_GLOBAL_DAILY_LIMIT,
   };
 }
+
+const rateLimitConfigSchema = z.object({
+  RATE_LIMIT_AUTH_DEFAULT_MAX: z.coerce.number().int().min(1).max(10000).default(100),
+  RATE_LIMIT_AUTH_DEFAULT_WINDOW_SECONDS: z.coerce.number().int().min(1).max(86400).default(10),
+  RATE_LIMIT_LOGIN_MAX: z.coerce.number().int().min(1).max(10000).default(5),
+  RATE_LIMIT_LOGIN_WINDOW_SECONDS: z.coerce.number().int().min(1).max(86400).default(60),
+  RATE_LIMIT_REGISTER_MAX: z.coerce.number().int().min(1).max(10000).default(5),
+  RATE_LIMIT_REGISTER_WINDOW_SECONDS: z.coerce.number().int().min(1).max(86400).default(900),
+  RATE_LIMIT_PASSWORD_RESET_MAX: z.coerce.number().int().min(1).max(10000).default(3),
+  RATE_LIMIT_PASSWORD_RESET_WINDOW_SECONDS: z.coerce.number().int().min(1).max(86400).default(900),
+  RATE_LIMIT_VERIFICATION_RESEND_MAX: z.coerce.number().int().min(1).max(10000).default(3),
+  RATE_LIMIT_VERIFICATION_RESEND_WINDOW_SECONDS: z.coerce.number().int().min(1).max(86400).default(900),
+  RATE_LIMIT_DOCTOR_SEARCH_MAX: z.coerce.number().int().min(1).max(10000).default(60),
+  RATE_LIMIT_DOCTOR_SEARCH_WINDOW_SECONDS: z.coerce.number().int().min(1).max(86400).default(60),
+  RATE_LIMIT_CONTACT_TICKET_MAX: z.coerce.number().int().min(1).max(10000).default(5),
+  RATE_LIMIT_CONTACT_TICKET_WINDOW_SECONDS: z.coerce.number().int().min(1).max(86400).default(900),
+  RATE_LIMIT_AVATAR_UPLOAD_MAX: z.coerce.number().int().min(1).max(10000).default(5),
+  RATE_LIMIT_AVATAR_UPLOAD_WINDOW_SECONDS: z.coerce.number().int().min(1).max(86400).default(900),
+});
+
+export interface RateLimitConfig {
+  authDefault: { max: number; windowSeconds: number };
+  login: { max: number; windowSeconds: number };
+  registration: { max: number; windowSeconds: number };
+  passwordReset: { max: number; windowSeconds: number };
+  verificationResend: { max: number; windowSeconds: number };
+  doctorSearch: { max: number; windowSeconds: number };
+  contactTicket: { max: number; windowSeconds: number };
+  avatarUpload: { max: number; windowSeconds: number };
+}
+
+export function parseRateLimitConfig(
+  environment: Record<string, string | undefined> = process.env,
+): RateLimitConfig {
+  const result = rateLimitConfigSchema.safeParse(environment);
+  if (!result.success) {
+    const fields = [...new Set(result.error.issues.map((issue) => issue.path[0]))];
+    throw new Error(`Rate limit configuration missing or invalid: ${fields.join(", ")}.`);
+  }
+
+  return {
+    authDefault: {
+      max: result.data.RATE_LIMIT_AUTH_DEFAULT_MAX,
+      windowSeconds: result.data.RATE_LIMIT_AUTH_DEFAULT_WINDOW_SECONDS,
+    },
+    login: {
+      max: result.data.RATE_LIMIT_LOGIN_MAX,
+      windowSeconds: result.data.RATE_LIMIT_LOGIN_WINDOW_SECONDS,
+    },
+    registration: {
+      max: result.data.RATE_LIMIT_REGISTER_MAX,
+      windowSeconds: result.data.RATE_LIMIT_REGISTER_WINDOW_SECONDS,
+    },
+    passwordReset: {
+      max: result.data.RATE_LIMIT_PASSWORD_RESET_MAX,
+      windowSeconds: result.data.RATE_LIMIT_PASSWORD_RESET_WINDOW_SECONDS,
+    },
+    verificationResend: {
+      max: result.data.RATE_LIMIT_VERIFICATION_RESEND_MAX,
+      windowSeconds: result.data.RATE_LIMIT_VERIFICATION_RESEND_WINDOW_SECONDS,
+    },
+    doctorSearch: {
+      max: result.data.RATE_LIMIT_DOCTOR_SEARCH_MAX,
+      windowSeconds: result.data.RATE_LIMIT_DOCTOR_SEARCH_WINDOW_SECONDS,
+    },
+    contactTicket: {
+      max: result.data.RATE_LIMIT_CONTACT_TICKET_MAX,
+      windowSeconds: result.data.RATE_LIMIT_CONTACT_TICKET_WINDOW_SECONDS,
+    },
+    avatarUpload: {
+      max: result.data.RATE_LIMIT_AVATAR_UPLOAD_MAX,
+      windowSeconds: result.data.RATE_LIMIT_AVATAR_UPLOAD_WINDOW_SECONDS,
+    },
+  };
+}
+
+export function getRateLimitConfig(): RateLimitConfig {
+  loadDotenv({ quiet: true });
+  return parseRateLimitConfig();
+}

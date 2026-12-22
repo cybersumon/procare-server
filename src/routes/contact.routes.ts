@@ -7,6 +7,11 @@ import {
   supportTicketSubmissionSchema,
   SupportTicketIdempotencyConflictError,
 } from "../lib/support-tickets.js";
+import {
+  applyRateLimitPolicy,
+  createIpRateLimitPolicy,
+  getConfiguredRateLimitConfig,
+} from "../lib/rate-limits.js";
 
 const router = Router();
 
@@ -29,6 +34,13 @@ router.post("/tickets", privateNoStore, async (request, response, next) => {
       response.status(400).json({ success: false, message: "Invalid support ticket request." });
       return;
     }
+
+    const rateLimitConfig = getConfiguredRateLimitConfig();
+    const rateLimitAllowed = await applyRateLimitPolicy(
+      response,
+      createIpRateLimitPolicy(request, "contact-ticket", rateLimitConfig.contactTicket),
+    );
+    if (!rateLimitAllowed) return;
 
     const { db } = await getMongoConnection();
     const result = await createSupportTicket(db, idempotencyKey.data, parsed.data);
