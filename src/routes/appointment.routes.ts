@@ -31,6 +31,14 @@ import {
   reviewSubmissionSchema,
   submitAppointmentReview,
 } from "../lib/reviews.js";
+import {
+  appointmentBookedEvents,
+  appointmentCancelledEvents,
+  consultationCompletedEvent,
+  consultationStartedEvent,
+  newReviewEvent,
+  persistNotificationsSafely,
+} from "../lib/notifications.js";
 import { ensureScheduleIndexes, SCHEDULE_COLLECTION } from "../lib/slots.js";
 import { requireAuth } from "../middleware/auth.middleware.js";
 import { requireRole } from "../middleware/role.middleware.js";
@@ -209,6 +217,24 @@ router.post("/:id/review", requireRole("user"), async (request, response, next) 
       new ObjectId(patientId),
       parsed.data,
     );
+    try {
+      const appointment = await db.collection(APPOINTMENT_COLLECTION).findOne(
+        { _id: new ObjectId(id) },
+        { projection: { doctorUserId: 1 } },
+      );
+      if (appointment?.doctorUserId instanceof ObjectId && ObjectId.isValid(data.id)) {
+        await persistNotificationsSafely(db, [
+          newReviewEvent({
+            reviewId: new ObjectId(data.id),
+            doctorUserId: appointment.doctorUserId,
+          }),
+        ]);
+      } else {
+        console.warn("Review notification recipient was unavailable.");
+      }
+    } catch {
+      console.warn("Review notification preparation failed.");
+    }
     response.status(201).json({ success: true, data });
   } catch (error) {
     if (error instanceof ReviewAppointmentNotFoundError) {
@@ -315,6 +341,7 @@ router.post("/", requireRole("user", "doctor", "operator"), async (request, resp
     const session = client.startSession();
     try {
       await session.withTransaction(async () => {
+        createdDoc = undefined;
         const heldSchedule = await schedules.findOneAndUpdate(
           {
             doctorId,
@@ -452,6 +479,42 @@ router.post("/", requireRole("user", "doctor", "operator"), async (request, resp
       return;
     }
 
+    try {
+      const expiredAppointments = await appointments.find(
+        {
+          doctorId,
+          slotId,
+          status: "cancelled",
+          cancelledAt: now,
+          cancellationReason: "Hold expired",
+        },
+        { projection: { patientId: 1, doctorUserId: 1 } },
+      ).toArray();
+      for (const appointment of expiredAppointments) {
+        if (
+          appointment._id instanceof ObjectId &&
+          appointment.patientId instanceof ObjectId &&
+          appointment.doctorUserId instanceof ObjectId
+        ) {
+          await persistNotificationsSafely(db, appointmentCancelledEvents({
+            appointmentId: appointment._id,
+            patientId: appointment.patientId,
+            doctorUserId: appointment.doctorUserId,
+          }));
+        }
+      }
+    } catch {
+      console.warn("Expired appointment notification preparation failed.");
+    }
+
+    if (createdDoc._id instanceof ObjectId) {
+      await persistNotificationsSafely(db, appointmentBookedEvents({
+        appointmentId: createdDoc._id,
+        patientId,
+        doctorUserId: eligibleDoctor.userId,
+      }));
+    }
+
     response.status(201).json({ success: true, data: serializeAppointment(createdDoc) });
   } catch (error) {
     next(error);
@@ -563,6 +626,17 @@ router.patch("/:id/cancel", async (request, response, next) => {
       await session.endSession();
     }
 
+    if (
+      existing.patientId instanceof ObjectId &&
+      existing.doctorUserId instanceof ObjectId
+    ) {
+      await persistNotificationsSafely(db, appointmentCancelledEvents({
+        appointmentId,
+        patientId: existing.patientId,
+        doctorUserId: existing.doctorUserId,
+      }));
+    }
+
     response.json({ success: true, status: "cancelled" });
   } catch (error) {
     next(error);
@@ -635,6 +709,19 @@ router.patch("/:id/status", requireRole("doctor", "operator"), async (request, r
     if (result.matchedCount !== 1) {
       response.status(409).json({ success: false, message: "Appointment status conflict." });
       return;
+    }
+
+    if (existing.patientId instanceof ObjectId) {
+      const notification = parsed.data.status === "in_progress"
+        ? consultationStartedEvent({
+            appointmentId,
+            patientId: existing.patientId,
+          })
+        : consultationCompletedEvent({
+            appointmentId,
+            patientId: existing.patientId,
+          });
+      await persistNotificationsSafely(db, [notification]);
     }
 
     response.json({

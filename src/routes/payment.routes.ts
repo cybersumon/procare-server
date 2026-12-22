@@ -17,6 +17,11 @@ import {
   validateSslCommerzTransaction,
   verifySslCommerzFailureOrCancel,
 } from "../lib/payments.js";
+import {
+  appointmentCancelledEvents,
+  paymentConfirmedEvents,
+  persistNotificationsSafely,
+} from "../lib/notifications.js";
 import { canDownloadReceipt, createReceiptPdf } from "../lib/receipts.js";
 import { ensureScheduleIndexes, SCHEDULE_COLLECTION } from "../lib/slots.js";
 import { requireAuth } from "../middleware/auth.middleware.js";
@@ -67,6 +72,50 @@ function formatDhakaDate(value: Date): string {
   }).format(value);
 }
 
+async function notifyVerifiedPaymentSafely(
+  db: Awaited<ReturnType<typeof getMongoConnection>>["db"],
+  payment: { _id?: unknown; appointmentId?: unknown; patientId?: unknown },
+): Promise<void> {
+  const paymentId = payment._id;
+  const appointmentId = payment.appointmentId;
+  const patientId = payment.patientId;
+  if (
+    !(paymentId instanceof ObjectId) ||
+    !(appointmentId instanceof ObjectId) ||
+    !(patientId instanceof ObjectId)
+  ) {
+    console.warn("Verified payment notification references were unavailable.");
+    return;
+  }
+
+  try {
+    const verifiedPayment = await db.collection(PAYMENT_COLLECTION).findOne({
+      _id: paymentId,
+      appointmentId,
+      patientId,
+      paymentStatus: "paid",
+    });
+    if (!verifiedPayment) return;
+
+    const appointment = await db.collection(APPOINTMENT_COLLECTION).findOne(
+      { _id: appointmentId, patientId },
+      { projection: { doctorUserId: 1 } },
+    );
+    if (!(appointment?.doctorUserId instanceof ObjectId)) {
+      console.warn("Verified payment notification recipient was unavailable.");
+      return;
+    }
+
+    await persistNotificationsSafely(db, paymentConfirmedEvents({
+      paymentId,
+      patientId,
+      doctorUserId: appointment.doctorUserId,
+    }));
+  } catch {
+    console.warn("Verified payment notification preparation failed.");
+  }
+}
+
 // Success callback এবং IPN একই idempotent server-side validation ব্যবহার করে।
 async function processValidatedSuccess(tranId: string, valId: string) {
   const { client, db } = await getMongoConnection();
@@ -78,7 +127,10 @@ async function processValidatedSuccess(tranId: string, valId: string) {
 
   const payment = await payments.findOne({ tranId });
   if (!payment) return { outcome: "not_found" as const };
-  if (payment.paymentStatus === "paid") return { outcome: "already_paid" as const };
+  if (payment.paymentStatus === "paid") {
+    await notifyVerifiedPaymentSafely(db, payment);
+    return { outcome: "already_paid" as const };
+  }
   if (!valId) return { outcome: "invalid" as const };
 
   const paymentConfig = getPaymentConfig();
@@ -225,6 +277,9 @@ async function processValidatedSuccess(tranId: string, valId: string) {
     await session.endSession();
   }
 
+  if (resultState === "paid" || resultState === "already_paid") {
+    await notifyVerifiedPaymentSafely(db, payment);
+  }
   return { outcome: resultState };
 }
 
@@ -256,8 +311,14 @@ async function processFailureOrCancel(tranId: string, kind: "failed" | "cancelle
 
   const now = new Date();
   const session = client.startSession();
+  let cancelledAppointment: {
+    appointmentId: ObjectId;
+    patientId: ObjectId;
+    doctorUserId: ObjectId;
+  } | undefined;
   try {
     await session.withTransaction(async () => {
+      cancelledAppointment = undefined;
       const updatedPayment = await payments.updateOne(
         { _id: payment._id, paymentStatus: "initiated" },
         {
@@ -272,7 +333,15 @@ async function processFailureOrCancel(tranId: string, kind: "failed" | "cancelle
 
       if (updatedPayment.matchedCount !== 1) return;
 
-      await appointments.updateOne(
+      const appointmentForNotification = await appointments.findOne(
+        {
+          _id: payment.appointmentId,
+          patientId: payment.patientId,
+          status: "pending",
+        },
+        { projection: { doctorUserId: 1 }, session },
+      );
+      const cancelled = await appointments.updateOne(
         { _id: payment.appointmentId, patientId: payment.patientId, status: "pending" },
         {
           $set: {
@@ -284,6 +353,18 @@ async function processFailureOrCancel(tranId: string, kind: "failed" | "cancelle
         },
         { session },
       );
+      if (
+        cancelled.matchedCount === 1 &&
+        appointmentForNotification?.doctorUserId instanceof ObjectId &&
+        payment.appointmentId instanceof ObjectId &&
+        payment.patientId instanceof ObjectId
+      ) {
+        cancelledAppointment = {
+          appointmentId: payment.appointmentId,
+          patientId: payment.patientId,
+          doctorUserId: appointmentForNotification.doctorUserId,
+        };
+      }
 
       await schedules.updateOne(
         {
@@ -312,6 +393,9 @@ async function processFailureOrCancel(tranId: string, kind: "failed" | "cancelle
     await session.endSession();
   }
 
+  if (cancelledAppointment) {
+    await persistNotificationsSafely(db, appointmentCancelledEvents(cancelledAppointment));
+  }
   return { outcome: kind };
 }
 

@@ -32,6 +32,10 @@ import {
   isActiveConsultationShareStatus,
   isConsultationStatusAvailable,
 } from "../lib/consultations.js";
+import {
+  persistNotificationsSafely,
+  prescriptionAvailableEvent,
+} from "../lib/notifications.js";
 import { requireAuth } from "../middleware/auth.middleware.js";
 import { requireRole } from "../middleware/role.middleware.js";
 import type { UserRole } from "../types/express.js";
@@ -803,6 +807,20 @@ router.put(
       if (!savedConsultation) {
         response.status(500).json({ success: false, message: "Could not save consultation." });
         return;
+      }
+
+      const savedConsultationId = (savedConsultation as { _id?: unknown } | null)?._id;
+      if (
+        parsed.data.prescriptions.length > 0 &&
+        savedConsultationId instanceof ObjectId &&
+        existingAppointment.patientId instanceof ObjectId
+      ) {
+        await persistNotificationsSafely(db, [
+          prescriptionAvailableEvent({
+            consultationId: savedConsultationId,
+            patientId: existingAppointment.patientId,
+          }),
+        ]);
       }
 
       response.json({ success: true, data: serializeConsultation(savedConsultation) });
