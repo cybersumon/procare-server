@@ -266,7 +266,7 @@ router.post(
         return;
       }
 
-      const { db } = await getMongoConnection();
+      const { client, db } = await getMongoConnection();
       const appointment = await db
         .collection<AppointmentForConsultation>(APPOINTMENT_COLLECTION)
         .findOne({ _id: new ObjectId(appointmentId) });
@@ -283,7 +283,7 @@ router.post(
         return;
       }
 
-      const data = await startOnlineConsultationMeeting(db, appointment, getDailyApiKey());
+      const data = await startOnlineConsultationMeeting(client, db, appointment, getDailyApiKey());
       response.json({ success: true, data });
     } catch (error) {
       handleMeetingError(error, response, next);

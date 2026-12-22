@@ -119,4 +119,13 @@ test("protected payment endpoints require JWT authentication", async (context) =
     const response = await fetch(`${baseUrl}${path}`, { method });
     assert.equal(response.status, 401);
   }
+
+  for (const path of ["/api/payments/success", "/api/payments/ipn", "/api/payments/fail", "/api/payments/cancel"]) {
+    const response = await fetch(`${baseUrl}${path}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Accept: "application/json" },
+      body: "{}",
+    });
+    assert.equal(response.status, 400);
+  }
 });

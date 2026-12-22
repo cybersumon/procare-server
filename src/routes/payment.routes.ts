@@ -1,9 +1,12 @@
 import { Router, type Request, type Response } from "express";
-import { ObjectId } from "mongodb";
+import { ObjectId, type Document } from "mongodb";
 
 import { getMongoConnection } from "../config/database.js";
 import { getAuthConfig, getPaymentConfig } from "../config/env.js";
-import { APPOINTMENT_COLLECTION } from "../lib/appointments.js";
+import {
+  acquireAppointmentLifecycleGuard,
+  APPOINTMENT_COLLECTION,
+} from "../lib/appointments.js";
 import {
   ensurePaymentIndexes,
   generateTranId,
@@ -28,6 +31,13 @@ import { requireAuth } from "../middleware/auth.middleware.js";
 import { requireRole } from "../middleware/role.middleware.js";
 
 const router = Router();
+
+class PaymentInitiationConflictError extends Error {
+  constructor() {
+    super("Appointment changed before payment initiation.");
+    this.name = "PaymentInitiationConflictError";
+  }
+}
 
 function getCallbackField(request: Request, key: string): string {
   const body = request.body as Record<string, unknown> | undefined;
@@ -222,6 +232,8 @@ async function processValidatedSuccess(tranId: string, valId: string) {
         {
           _id: freshPayment.appointmentId,
           patientId: freshPayment.patientId,
+          doctorId: freshPayment.doctorId,
+          slotId: freshPayment.slotId,
           status: "pending",
           holdExpiresAt: { $gt: now },
         },
@@ -230,6 +242,7 @@ async function processValidatedSuccess(tranId: string, valId: string) {
             status: "confirmed",
             updatedAt: now,
           },
+          $inc: { lifecycleVersion: 1 },
         },
         { session },
       );
@@ -342,7 +355,13 @@ async function processFailureOrCancel(tranId: string, kind: "failed" | "cancelle
         { projection: { doctorUserId: 1 }, session },
       );
       const cancelled = await appointments.updateOne(
-        { _id: payment.appointmentId, patientId: payment.patientId, status: "pending" },
+        {
+          _id: payment.appointmentId,
+          patientId: payment.patientId,
+          doctorId: payment.doctorId,
+          slotId: payment.slotId,
+          status: "pending",
+        },
         {
           $set: {
             status: "cancelled",
@@ -350,6 +369,7 @@ async function processFailureOrCancel(tranId: string, kind: "failed" | "cancelle
             cancellationReason: kind === "failed" ? "Payment failed" : "Payment cancelled",
             updatedAt: now,
           },
+          $inc: { lifecycleVersion: 1 },
         },
         { session },
       );
@@ -420,7 +440,7 @@ router.post(
 
       const patientId = new ObjectId(patientIdStr);
       const appointmentId = new ObjectId(parsed.data.appointmentId);
-      const { db } = await getMongoConnection();
+      const { client, db } = await getMongoConnection();
       await Promise.all([ensurePaymentIndexes(db), ensureScheduleIndexes(db)]);
 
       const appointment = await db.collection(APPOINTMENT_COLLECTION).findOne({ _id: appointmentId });
@@ -447,35 +467,7 @@ router.post(
         return;
       }
 
-      const activeHold = await db.collection(SCHEDULE_COLLECTION).findOne(
-        {
-          doctorId: appointment.doctorId,
-          slots: {
-            $elemMatch: {
-              slotId: appointment.slotId,
-              state: "held",
-              holdOwner: patientId,
-              expiresAt: { $gt: now },
-            },
-          },
-        },
-        { projection: { _id: 1 } },
-      );
-
-      if (!activeHold) {
-        response.status(409).json({ success: false, message: "Active slot hold not found." });
-        return;
-      }
-
       const payments = db.collection(PAYMENT_COLLECTION);
-      const alreadyPaid = await payments.findOne(
-        { appointmentId, paymentStatus: "paid" },
-        { projection: { _id: 1 } },
-      );
-      if (alreadyPaid) {
-        response.status(409).json({ success: false, message: "Appointment is already paid." });
-        return;
-      }
 
       const amount = Number(appointment.fee);
       if (!Number.isFinite(amount) || amount <= 0) {
@@ -493,29 +485,83 @@ router.post(
         { projection: { name: 1, email: 1 } },
       );
 
-      let paymentInsertId: ObjectId;
+      let paymentReservation:
+        | { kind: "existing"; payment: Document }
+        | { kind: "inserted"; paymentId: ObjectId };
+      const session = client.startSession();
       try {
-        const paymentInsert = await payments.insertOne({
-          appointmentId,
-          bookingReference: String(appointment.bookingReference),
-          patientId,
-          doctorId: appointment.doctorId,
-          slotId: String(appointment.slotId),
-          tranId,
-          valId: null,
-          gatewayUrl: null,
-          amount,
-          currency: PAYMENT_CURRENCY,
-          paymentStatus: "initiated",
-          gatewayStatus: null,
-          reconciliationRequired: false,
-          reconciliationNote: null,
-          validatedAt: null,
-          createdAt: now,
-          updatedAt: now,
+        const transactionReservation = await session.withTransaction(async () => {
+          const existing = await payments.findOne(
+            {
+              appointmentId,
+              paymentStatus: { $in: ["initiated", "paid"] },
+            },
+            { session },
+          );
+          if (existing) return { kind: "existing" as const, payment: existing };
+
+          const activeHold = await db.collection(SCHEDULE_COLLECTION).findOne(
+            {
+              doctorId: appointment.doctorId,
+              slots: {
+                $elemMatch: {
+                  slotId: appointment.slotId,
+                  state: "held",
+                  holdOwner: patientId,
+                  expiresAt: { $gt: now },
+                },
+              },
+            },
+            { projection: { _id: 1 }, session },
+          );
+          if (!activeHold) throw new PaymentInitiationConflictError();
+
+          const guarded = await acquireAppointmentLifecycleGuard(
+            db,
+            session,
+            {
+              _id: appointmentId,
+              patientId,
+              doctorId: appointment.doctorId,
+              slotId: appointment.slotId,
+              status: "pending",
+              holdExpiresAt: { $gt: now },
+            },
+            now,
+          );
+          if (!guarded) throw new PaymentInitiationConflictError();
+
+          const paymentInsert = await payments.insertOne({
+            appointmentId,
+            bookingReference: String(appointment.bookingReference),
+            patientId,
+            doctorId: appointment.doctorId,
+            slotId: String(appointment.slotId),
+            tranId,
+            valId: null,
+            gatewayUrl: null,
+            amount,
+            currency: PAYMENT_CURRENCY,
+            paymentStatus: "initiated",
+            gatewayStatus: null,
+            reconciliationRequired: false,
+            reconciliationNote: null,
+            validatedAt: null,
+            createdAt: now,
+            updatedAt: now,
+          }, { session });
+          return { kind: "inserted" as const, paymentId: paymentInsert.insertedId };
         });
-        paymentInsertId = paymentInsert.insertedId;
+        if (!transactionReservation) throw new Error("Payment reservation transaction returned no result.");
+        paymentReservation = transactionReservation;
       } catch (error) {
+        if (error instanceof PaymentInitiationConflictError) {
+          response.status(409).json({
+            success: false,
+            message: "Appointment or active slot hold changed before payment initiation.",
+          });
+          return;
+        }
         if (typeof error === "object" && error !== null && "code" in error && error.code === 11000) {
           const existing = await payments.findOne({
             appointmentId,
@@ -544,6 +590,33 @@ router.post(
           return;
         }
         throw error;
+      } finally {
+        await session.endSession();
+      }
+
+      if (paymentReservation.kind === "existing") {
+        const existing = paymentReservation.payment;
+        if (existing.paymentStatus === "paid") {
+          response.status(409).json({ success: false, message: "Appointment is already paid." });
+          return;
+        }
+        if (typeof existing.gatewayUrl === "string" && existing.gatewayUrl) {
+          response.status(200).json({
+            success: true,
+            data: {
+              tranId: existing.tranId,
+              amount: existing.amount,
+              currency: existing.currency,
+              gatewayUrl: existing.gatewayUrl,
+            },
+          });
+          return;
+        }
+        response.status(409).json({
+          success: false,
+          message: "Payment initiation is already in progress.",
+        });
+        return;
       }
 
       // Gateway network call database transaction-এর বাইরে রাখি।
@@ -561,7 +634,7 @@ router.post(
 
       if (!initResult.ok || !initResult.gatewayUrl) {
         await payments.updateOne(
-          { _id: paymentInsertId, paymentStatus: "initiated" },
+          { _id: paymentReservation.paymentId, paymentStatus: "initiated" },
           {
             $set: {
               paymentStatus: "failed",
@@ -578,7 +651,7 @@ router.post(
       }
 
       await payments.updateOne(
-        { _id: paymentInsertId, paymentStatus: "initiated" },
+        { _id: paymentReservation.paymentId, paymentStatus: "initiated" },
         { $set: { gatewayUrl: initResult.gatewayUrl, updatedAt: new Date() } },
       );
 

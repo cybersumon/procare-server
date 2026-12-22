@@ -13,6 +13,7 @@ export const notificationTypeSchema = z.enum([
   "appointment_booked",
   "payment_confirmed",
   "appointment_cancelled",
+  "appointment_rescheduled",
   "consultation_started",
   "consultation_completed",
   "prescription_available",
@@ -105,10 +106,17 @@ function createRecipientEvent(input: {
   message: string;
   resourceType: NotificationResourceType;
   resourceId: ObjectId;
+  eventVersion?: number;
 }): NotificationEvent {
+  const { eventVersion, ...event } = input;
   return createEvent({
-    ...input,
-    eventKey: `${input.type}:${input.resourceId.toHexString()}:${input.recipientId.toHexString()}`,
+    ...event,
+    eventKey: [
+      input.type,
+      input.resourceId.toHexString(),
+      ...(eventVersion === undefined ? [] : [String(eventVersion)]),
+      input.recipientId.toHexString(),
+    ].join(":"),
   });
 }
 
@@ -154,6 +162,34 @@ export function appointmentCancelledEvents(
       message: "An assigned appointment has been cancelled.",
       resourceType: "appointment",
       resourceId: appointment.appointmentId,
+    }),
+  ];
+}
+
+export function appointmentRescheduledEvents(input: {
+  appointmentId: ObjectId;
+  patientId: ObjectId;
+  doctorUserId: ObjectId;
+  rescheduleCount: number;
+}): NotificationEvent[] {
+  return [
+    createRecipientEvent({
+      recipientId: input.patientId,
+      type: "appointment_rescheduled",
+      title: "Appointment rescheduled",
+      message: "Your appointment time has been updated.",
+      resourceType: "appointment",
+      resourceId: input.appointmentId,
+      eventVersion: input.rescheduleCount,
+    }),
+    createRecipientEvent({
+      recipientId: input.doctorUserId,
+      type: "appointment_rescheduled",
+      title: "Appointment rescheduled",
+      message: "An assigned appointment time has been updated.",
+      resourceType: "appointment",
+      resourceId: input.appointmentId,
+      eventVersion: input.rescheduleCount,
     }),
   ];
 }

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { ObjectId, type Db } from "mongodb";
+import { ObjectId, type Db, type MongoClient } from "mongodb";
 
 import {
   closeConsultationMeeting,
@@ -55,6 +55,7 @@ function createMemoryDb() {
     doctorUserId,
     mode: "online",
     status: "confirmed",
+    lifecycleVersion: 0,
   };
   const meetings = new Map<string, TestDocument>();
 
@@ -84,6 +85,17 @@ function createMemoryDb() {
   };
   const appointmentCollection = {
     findOne: async (filter: TestDocument) => (matches(appointment, filter) ? { ...appointment } : null),
+    updateOne: async (filter: TestDocument, update: TestDocument) => {
+      if (!matches(appointment, filter)) return { matchedCount: 0 };
+      const mutableAppointment = appointment as TestDocument;
+      Object.assign(mutableAppointment, update.$set);
+      if (typeof update.$inc === "object" && update.$inc !== null) {
+        for (const [key, increment] of Object.entries(update.$inc)) {
+          mutableAppointment[key] = Number(mutableAppointment[key] ?? 0) + Number(increment);
+        }
+      }
+      return { matchedCount: 1 };
+    },
   };
   const db = {
     collection(name: string) {
@@ -92,8 +104,15 @@ function createMemoryDb() {
       throw new Error(`Unexpected collection: ${name}`);
     },
   } as unknown as Db;
+  const client = {
+    startSession: () => ({
+      withTransaction: async <T>(callback: () => Promise<T>) => callback(),
+      endSession: async () => {},
+    }),
+  } as unknown as MongoClient;
 
   return {
+    client,
     db,
     appointment,
     meeting: () => meetings.get(String(appointment._id)),
@@ -135,11 +154,11 @@ test("parallel starts share one provisioning lease and closure waits for room se
     },
   };
   const factory = providerFactory(provider);
-  const starting = startOnlineConsultationMeeting(fixture.db, fixture.appointment, "test-key", factory);
+  const starting = startOnlineConsultationMeeting(fixture.client, fixture.db, fixture.appointment, "test-key", factory);
 
   await createStarted.promise;
   await assert.rejects(
-    startOnlineConsultationMeeting(fixture.db, fixture.appointment, "test-key", factory),
+    startOnlineConsultationMeeting(fixture.client, fixture.db, fixture.appointment, "test-key", factory),
     MeetingSetupInProgressError,
   );
   await assert.rejects(
@@ -153,6 +172,7 @@ test("parallel starts share one provisioning lease and closure waits for room se
   assert.equal(roomCreations, 1);
   assert.equal(tokenRequests, 1);
   assert.equal(roomClosures, 0);
+  assert.equal(fixture.appointment.lifecycleVersion, 1);
 });
 
 test("completion tombstone wins against a later room reservation", async () => {
@@ -174,7 +194,7 @@ test("completion tombstone wins against a later room reservation", async () => {
   await closeConsultationMeeting(fixture.db, fixture.appointment, undefined, factory);
   assert.equal(fixture.meeting()?.state, "closed");
   await assert.rejects(
-    startOnlineConsultationMeeting(fixture.db, fixture.appointment, "test-key", factory),
+    startOnlineConsultationMeeting(fixture.client, fixture.db, fixture.appointment, "test-key", factory),
     MeetingNotReadyError,
   );
   assert.equal(roomCreations, 0);
@@ -216,7 +236,7 @@ test("a closing state blocks later tokens and room recreation; close failures ar
     },
   };
   const factory = providerFactory(provider);
-  await startOnlineConsultationMeeting(fixture.db, fixture.appointment, "test-key", factory);
+  await startOnlineConsultationMeeting(fixture.client, fixture.db, fixture.appointment, "test-key", factory);
 
   blockNextToken = true;
   const joining = joinOnlineConsultationMeeting(
@@ -250,7 +270,7 @@ test("a closing state blocks later tokens and room recreation; close failures ar
   await closeStarted.promise;
   assert.equal(fixture.meeting()?.state, "closing");
   await assert.rejects(
-    startOnlineConsultationMeeting(fixture.db, fixture.appointment, "test-key", factory),
+    startOnlineConsultationMeeting(fixture.client, fixture.db, fixture.appointment, "test-key", factory),
     MeetingNotReadyError,
   );
   finishClose.resolve();
@@ -281,7 +301,7 @@ test("missing rooms recover only for active appointments", async () => {
     async closeRoom() {},
   };
   const factory = providerFactory(provider);
-  await startOnlineConsultationMeeting(activeFixture.db, activeFixture.appointment, "test-key", factory);
+  await startOnlineConsultationMeeting(activeFixture.client, activeFixture.db, activeFixture.appointment, "test-key", factory);
   returnMissingRoom = true;
   const recovered = await joinOnlineConsultationMeeting(
     activeFixture.db,
@@ -312,6 +332,7 @@ test("missing rooms recover only for active appointments", async () => {
   };
   const terminalFactory = providerFactory(terminalProvider);
   await startOnlineConsultationMeeting(
+    terminalFixture.client,
     terminalFixture.db,
     terminalFixture.appointment,
     "test-key",

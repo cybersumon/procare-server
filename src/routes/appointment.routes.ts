@@ -13,6 +13,7 @@ import {
   ensureAppointmentIndexes,
   generateBookingReference,
   HOLD_DURATION_MS,
+  rescheduleAppointmentSchema,
   serializeAdminAppointment,
 } from "../lib/appointments.js";
 import {
@@ -34,11 +35,13 @@ import {
 import {
   appointmentBookedEvents,
   appointmentCancelledEvents,
+  appointmentRescheduledEvents,
   consultationCompletedEvent,
   consultationStartedEvent,
   newReviewEvent,
   persistNotificationsSafely,
 } from "../lib/notifications.js";
+import { rescheduleAppointment } from "../lib/rescheduling.js";
 import { ensureScheduleIndexes, SCHEDULE_COLLECTION } from "../lib/slots.js";
 import { requireAuth } from "../middleware/auth.middleware.js";
 import { requireRole } from "../middleware/role.middleware.js";
@@ -68,7 +71,8 @@ function handleMeetingClosureError(error: unknown, response: Response): boolean 
 }
 
 function serializeAppointment(doc: Record<string, unknown>) {
-  const { _id, patientId, doctorId, doctorUserId, ...rest } = doc;
+  const { _id, patientId, doctorId, doctorUserId, lifecycleVersion, ...rest } = doc;
+  void lifecycleVersion;
   return {
     id: String(_id),
     patientId: String(patientId),
@@ -449,6 +453,9 @@ router.post("/", requireRole("user", "doctor", "operator"), async (request, resp
           holdExpiresAt,
           cancelledAt: null,
           cancellationReason: null,
+          lifecycleVersion: 0,
+          rescheduleCount: 0,
+          rescheduleHistory: [],
           createdAt: now,
           updatedAt: now,
         };
@@ -521,6 +528,74 @@ router.post("/", requireRole("user", "doctor", "operator"), async (request, resp
   }
 });
 
+router.patch("/:id/reschedule", requireRole("user"), async (request, response, next) => {
+  try {
+    const id = request.params.id;
+    const parsed = rescheduleAppointmentSchema.safeParse(request.body);
+    const patientIdValue = request.authUser?.id;
+    if (typeof id !== "string" || !ObjectId.isValid(id) || !parsed.success) {
+      response.status(400).json({ success: false, message: "Invalid reschedule request." });
+      return;
+    }
+    if (!patientIdValue || !ObjectId.isValid(patientIdValue)) {
+      response.status(401).json({ success: false, message: "Authentication required." });
+      return;
+    }
+
+    const patientId = new ObjectId(patientIdValue);
+    const appointmentId = new ObjectId(id);
+    const { client, db } = await getMongoConnection();
+    const result = await rescheduleAppointment(
+      client,
+      db,
+      patientId,
+      appointmentId,
+      parsed.data.slotId,
+    );
+    if (!result.ok) {
+      const status = result.reason === "not_found" ? 404 : 409;
+      const message = result.reason === "not_found"
+        ? "Appointment not found."
+        : result.reason === "payment_in_progress"
+          ? "Appointment cannot be rescheduled while payment is in progress."
+          : result.reason === "payment_required"
+            ? "A verified paid transaction is required."
+            : result.reason === "meeting_exists"
+              ? "Online appointment cannot be rescheduled after meeting setup."
+              : result.reason === "too_soon"
+                ? "Both appointment times must be at least two hours away."
+                : result.reason === "reschedule_limit"
+                  ? "Appointment has reached its reschedule limit."
+                  : result.reason === "hold_expired"
+                    ? "The appointment hold is no longer active."
+                    : result.reason === "invalid_slot"
+                      ? "Destination slot is not eligible."
+                      : result.reason === "invalid_status"
+                        ? "Appointment is not eligible for rescheduling."
+                        : "Destination slot is no longer available.";
+      response.status(status).json({ success: false, message });
+      return;
+    }
+
+    for (const expiredAppointment of result.expiredAppointments) {
+      await persistNotificationsSafely(db, appointmentCancelledEvents(expiredAppointment));
+    }
+    await persistNotificationsSafely(db, appointmentRescheduledEvents({
+      appointmentId: result.appointmentId,
+      patientId: result.patientId,
+      doctorUserId: result.doctorUserId,
+      rescheduleCount: result.rescheduleCount,
+    }));
+
+    response.json({
+      success: true,
+      data: serializeAppointment(result.appointment),
+    });
+  } catch (error) {
+    next(error);
+  }
+});
+
 // কেবল owning patient নিজের Pending appointment বাতিল করে নিজস্ব hold ছাড়তে পারবেন।
 router.patch("/:id/cancel", async (request, response, next) => {
   try {
@@ -584,6 +659,7 @@ router.patch("/:id/cancel", async (request, response, next) => {
               cancellationReason: parsed.data.reason ?? "Cancelled by patient",
               updatedAt: now,
             },
+            $inc: { lifecycleVersion: 1 },
           },
           { session },
         );
@@ -703,7 +779,7 @@ router.patch("/:id/status", requireRole("doctor", "operator"), async (request, r
 
     const result = await appointments.updateOne(
       { _id: appointmentId, doctorUserId, status: existing.status },
-      { $set: updateFields },
+      { $set: updateFields, $inc: { lifecycleVersion: 1 } },
     );
 
     if (result.matchedCount !== 1) {

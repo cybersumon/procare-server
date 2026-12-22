@@ -10,6 +10,7 @@ import {
   createAppointmentSchema,
   doctorAppointmentStatusSchema,
   generateBookingReference,
+  rescheduleAppointmentSchema,
   serializeAdminAppointment,
 } from "../src/lib/appointments.js";
 
@@ -32,6 +33,9 @@ test("appointment schemas block client-supplied price and invalid inputs", () =>
   assert.equal(doctorAppointmentStatusSchema.safeParse({ status: "in_progress", attendance: "present" }).success, true);
   assert.equal(doctorAppointmentStatusSchema.safeParse({ status: "confirmed" }).success, false);
   assert.equal(appointmentListQuerySchema.safeParse({ status: "pending", page: "1", limit: "10" }).success, true);
+  assert.equal(rescheduleAppointmentSchema.safeParse({ slotId: "slot-next" }).success, true);
+  assert.equal(rescheduleAppointmentSchema.safeParse({ slotId: "" }).success, false);
+  assert.equal(rescheduleAppointmentSchema.safeParse({ slotId: "slot-next", fee: 5 }).success, false);
 });
 
 test("appointment status transitions and booking reference generation", () => {
@@ -96,6 +100,7 @@ test("all /api/appointments routes require JWT authentication", async (context) 
     ["/api/appointments/507f1f77bcf86cd799439011", "GET"],
     ["/api/appointments", "POST"],
     ["/api/appointments/507f1f77bcf86cd799439011/cancel", "PATCH"],
+    ["/api/appointments/507f1f77bcf86cd799439011/reschedule", "PATCH"],
     ["/api/appointments/507f1f77bcf86cd799439011/status", "PATCH"],
   ]) {
     const response = await fetch(`${baseUrl}${path}`, { method });

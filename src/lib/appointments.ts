@@ -1,10 +1,12 @@
 import crypto from "node:crypto";
-import type { Db } from "mongodb";
+import type { ClientSession, Db, Document } from "mongodb";
 import { ObjectId } from "mongodb";
 import { z } from "zod";
 
 export const APPOINTMENT_COLLECTION = "appointments";
 export const HOLD_DURATION_MS = 10 * 60 * 1000;
+export const RESCHEDULE_MIN_NOTICE_MS = 2 * 60 * 60 * 1000;
+export const MAX_APPOINTMENT_RESCHEDULES = 2;
 
 export type AppointmentStatus =
   | "pending"
@@ -24,6 +26,12 @@ export const createAppointmentSchema = z
 export const cancelAppointmentSchema = z
   .object({
     reason: z.string().trim().min(2).max(300).optional(),
+  })
+  .strict();
+
+export const rescheduleAppointmentSchema = z
+  .object({
+    slotId: z.string().trim().min(1).max(120),
   })
   .strict();
 
@@ -105,4 +113,22 @@ export function ensureAppointmentIndexes(db: Db): Promise<void> {
     });
 
   return appointmentIndexesPromise;
+}
+
+// Payment, meeting provisioning ও reschedule একই appointment document-এ লিখে race serialize করে।
+export async function acquireAppointmentLifecycleGuard(
+  db: Db,
+  session: ClientSession,
+  filter: Document,
+  now: Date,
+): Promise<boolean> {
+  const result = await db.collection(APPOINTMENT_COLLECTION).updateOne(
+    filter,
+    {
+      $inc: { lifecycleVersion: 1 },
+      $set: { updatedAt: now },
+    },
+    { session },
+  );
+  return result.matchedCount === 1;
 }

@@ -7,6 +7,7 @@ import app from "../src/index.js";
 import {
   appointmentBookedEvents,
   appointmentCancelledEvents,
+  appointmentRescheduledEvents,
   clearNotifications,
   consultationCompletedEvent,
   consultationStartedEvent,
@@ -24,6 +25,31 @@ import {
   prescriptionAvailableEvent,
   type NotificationDocument,
 } from "../src/lib/notifications.js";
+
+test("reschedule notifications use a unique event key for each successful version", () => {
+  const appointmentId = new ObjectId();
+  const patientId = new ObjectId();
+  const doctorUserId = new ObjectId();
+  const firstVersion = appointmentRescheduledEvents({
+    appointmentId,
+    patientId,
+    doctorUserId,
+    rescheduleCount: 1,
+  });
+  const secondVersion = appointmentRescheduledEvents({
+    appointmentId,
+    patientId,
+    doctorUserId,
+    rescheduleCount: 2,
+  });
+
+  assert.equal(firstVersion.length, 2);
+  assert.equal(new Set(firstVersion.map((event) => event.eventKey)).size, 2);
+  assert.equal(
+    firstVersion.some((event) => secondVersion.some((next) => next.eventKey === event.eventKey)),
+    false,
+  );
+});
 
 function createMemoryDb(): { db: Db; documents: NotificationDocument[] } {
   const documents: NotificationDocument[] = [];

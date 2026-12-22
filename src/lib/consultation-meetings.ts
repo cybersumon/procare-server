@@ -1,7 +1,16 @@
 import { randomUUID } from "node:crypto";
-import { MongoServerError, ObjectId, type Db, type Document } from "mongodb";
+import {
+  MongoServerError,
+  ObjectId,
+  type Db,
+  type Document,
+  type MongoClient,
+} from "mongodb";
 
-import { APPOINTMENT_COLLECTION } from "./appointments.js";
+import {
+  APPOINTMENT_COLLECTION,
+  acquireAppointmentLifecycleGuard,
+} from "./appointments.js";
 import { createDailyProvider, DailyProviderError, type DailyProvider, type DailyRoom } from "./daily.js";
 
 export const CONSULTATION_MEETING_COLLECTION = "consultation_meetings";
@@ -102,87 +111,118 @@ async function findMeeting(
 }
 
 async function reserveMeeting(
+  client: MongoClient,
   db: Db,
   appointment: OnlineAppointment,
 ): Promise<{ meeting: ConsultationMeeting; leaseId?: string }> {
   const meetings = db.collection<ConsultationMeeting>(CONSULTATION_MEETING_COLLECTION);
   const now = new Date();
-  let meeting = await findMeeting(db, appointment._id);
+  const session = client.startSession();
+  try {
+    const reservation = await session.withTransaction(async () => {
+      const currentAppointment = await db
+        .collection<OnlineAppointment>(APPOINTMENT_COLLECTION)
+        .findOne(
+          {
+            _id: appointment._id,
+            patientId: appointment.patientId,
+            doctorUserId: appointment.doctorUserId,
+            mode: "online",
+            status: { $in: ["confirmed", "in_progress"] },
+          },
+          { session },
+        );
+      if (!currentAppointment) throw new MeetingNotReadyError();
 
-  if (!meeting) {
-    const leaseId = randomUUID();
-    const newMeeting: ConsultationMeeting = {
-      _id: new ObjectId(),
-      appointmentId: appointment._id,
-      patientId: appointment.patientId,
-      doctorUserId: appointment.doctorUserId,
-      roomName: `prc-${randomUUID()}`,
-      state: "provisioning",
-      leaseId,
-      leaseExpiresAt: new Date(now.getTime() + MEETING_LEASE_MS),
-      createdAt: now,
-      updatedAt: now,
-    };
-    try {
-      await meetings.insertOne(newMeeting);
-      return { meeting: newMeeting, leaseId };
-    } catch (error) {
-      if (!isDuplicateKeyError(error)) throw error;
-      meeting = await findMeeting(db, appointment._id);
-      if (!meeting) throw error;
-    }
-  }
+      const meeting = await meetings.findOne(
+        { appointmentId: appointment._id },
+        { session },
+      );
+      if (meeting) {
+        assertMeetingBoundToAppointment(meeting, currentAppointment);
+        if (meeting.state === "ready") return { meeting };
+        if (meeting.state === "closing" || meeting.state === "closed") {
+          throw new MeetingNotReadyError();
+        }
+        const currentLeaseExpiry =
+          meeting.leaseExpiresAt instanceof Date ? meeting.leaseExpiresAt.getTime() : 0;
+        if (currentLeaseExpiry > now.getTime()) throw new MeetingSetupInProgressError();
+      }
 
-  assertMeetingBoundToAppointment(meeting, appointment);
-  if (meeting.state === "ready") return { meeting };
-  if (meeting.state === "closing" || meeting.state === "closed") {
-    throw new MeetingNotReadyError();
-  }
+      const guardFilter: Document = {
+        _id: currentAppointment._id,
+        patientId: currentAppointment.patientId,
+        doctorUserId: currentAppointment.doctorUserId,
+        mode: "online",
+        status: currentAppointment.status,
+      };
+      if (typeof currentAppointment.slotId === "string") {
+        guardFilter.slotId = currentAppointment.slotId;
+      }
+      if (currentAppointment.startAt instanceof Date) {
+        guardFilter.startAt = currentAppointment.startAt;
+      }
+      const guarded = await acquireAppointmentLifecycleGuard(
+        db,
+        session,
+        guardFilter,
+        now,
+      );
+      if (!guarded) throw new MeetingNotReadyError();
 
-  const currentLeaseExpiry =
-    meeting.leaseExpiresAt instanceof Date ? meeting.leaseExpiresAt.getTime() : 0;
-  if (currentLeaseExpiry > now.getTime()) throw new MeetingSetupInProgressError();
+      const leaseId = randomUUID();
+      const leaseExpiresAt = new Date(now.getTime() + MEETING_LEASE_MS);
+      if (!meeting) {
+        const newMeeting: ConsultationMeeting = {
+          _id: new ObjectId(),
+          appointmentId: appointment._id,
+          patientId: currentAppointment.patientId,
+          doctorUserId: currentAppointment.doctorUserId,
+          roomName: `prc-${randomUUID()}`,
+          state: "provisioning",
+          leaseId,
+          leaseExpiresAt,
+          createdAt: now,
+          updatedAt: now,
+        };
+        await meetings.insertOne(newMeeting, { session });
+        return { meeting: newMeeting, leaseId };
+      }
 
-  const leaseId = randomUUID();
-  const claim = await meetings.updateOne(
-    {
-      appointmentId: appointment._id,
-      patientId: appointment.patientId,
-      doctorUserId: appointment.doctorUserId,
-      state: "provisioning",
-      $or: [
-        { leaseExpiresAt: { $lte: now } },
-        { leaseExpiresAt: { $exists: false } },
-      ],
-    },
-    {
-      $set: {
+      const claim = await meetings.updateOne(
+        {
+          _id: meeting._id,
+          appointmentId: appointment._id,
+          state: "provisioning",
+          $or: [
+            { leaseExpiresAt: { $lte: now } },
+            { leaseExpiresAt: { $exists: false } },
+          ],
+        },
+        { $set: { leaseId, leaseExpiresAt, updatedAt: now } },
+        { session },
+      );
+      if (claim.matchedCount !== 1) throw new MeetingSetupInProgressError();
+      return {
+        meeting: { ...meeting, leaseId, leaseExpiresAt },
         leaseId,
-        leaseExpiresAt: new Date(now.getTime() + MEETING_LEASE_MS),
-        updatedAt: now,
-      },
-    },
-  );
-  if (claim.matchedCount !== 1) {
-    const current = await findMeeting(db, appointment._id);
-    if (current?.state === "ready") {
-      assertMeetingBoundToAppointment(current, appointment);
-      return { meeting: current };
+      };
+    });
+    if (!reservation) throw new MeetingNotReadyError();
+    return reservation;
+  } catch (error) {
+    if (isDuplicateKeyError(error)) {
+      const existing = await findMeeting(db, appointment._id);
+      if (existing?.state === "ready") {
+        assertMeetingBoundToAppointment(existing, appointment);
+        return { meeting: existing };
+      }
+      if (existing?.state === "provisioning") throw new MeetingSetupInProgressError();
     }
-    if (current?.state === "closing" || current?.state === "closed") {
-      throw new MeetingNotReadyError();
-    }
-    throw new MeetingSetupInProgressError();
+    throw error;
+  } finally {
+    await session.endSession();
   }
-
-  return {
-    meeting: {
-      ...meeting,
-      leaseId,
-      leaseExpiresAt: new Date(now.getTime() + MEETING_LEASE_MS),
-    },
-    leaseId,
-  };
 }
 
 async function isAppointmentStillOnlineAndActive(db: Db, appointment: OnlineAppointment): Promise<boolean> {
@@ -439,6 +479,7 @@ async function claimClosingState(
 }
 
 export async function startOnlineConsultationMeeting(
+  client: MongoClient,
   db: Db,
   appointment: OnlineAppointment,
   apiKey: string | undefined,
@@ -455,7 +496,7 @@ export async function startOnlineConsultationMeeting(
 
   await ensureConsultationMeetingIndexes(db);
   const provider = providerFactory(apiKey);
-  const reservation = await reserveMeeting(db, appointment);
+  const reservation = await reserveMeeting(client, db, appointment);
   if (reservation.meeting.state === "ready") {
     return issueMeetingAccess(
       db,
