@@ -4,6 +4,18 @@ import { z } from "zod";
 
 import { getMongoConnection } from "../config/database.js";
 import {
+  createFacilitySchema,
+  ensureFacilityIndexes,
+  FACILITY_COLLECTION,
+  facilityListQuerySchema,
+  facilityStatusSchema,
+  generateSlug,
+  serializeFacility,
+  updateFacilitySchema,
+  validateDepartmentIds,
+  type FacilityDocument,
+} from "../lib/facilities.js";
+import {
   buildAdminActiveAppointmentPipeline,
   buildAdminTopSpecialtiesPipeline,
   buildVerifiedRevenuePipeline,
@@ -563,6 +575,248 @@ router.patch("/doctor-applications/:id/review", async (request, response, next) 
 
     response.json({ success: true, verificationStatus: nextStatus, verifiedBadge: parsed.data.action === "approve" });
   } catch (error) { next(error); }
+});
+
+// ─────────────────────────────────────────────────────────────
+// Facility Management Endpoints
+// ─────────────────────────────────────────────────────────────
+
+// Paginated facility list — name search, type/city/status filter, deterministic sort।
+router.get("/facilities", async (request, response, next) => {
+  try {
+    const parsed = facilityListQuerySchema.safeParse(request.query);
+    if (!parsed.success) {
+      response.status(400).json({ success: false, message: "Invalid facility query." });
+      return;
+    }
+
+    const { page, limit, search, type, city, status } = parsed.data;
+    const filter: Record<string, unknown> = {};
+    if (type) filter.type = type;
+    if (city) filter.city = { $regex: `^${escapeRegex(city)}$`, $options: "i" };
+    if (status) filter.status = status;
+    if (search) {
+      // Name search — regex escape করে injection থেকে রক্ষা করি।
+      filter.name = { $regex: escapeRegex(search), $options: "i" };
+    }
+
+    const { db } = await getMongoConnection();
+    await ensureFacilityIndexes(db);
+    const facilities = db.collection<FacilityDocument>(FACILITY_COLLECTION);
+    const [items, total] = await Promise.all([
+      facilities
+        .find(filter)
+        .sort({ name: 1, _id: 1 })
+        .skip((page - 1) * limit)
+        .limit(limit)
+        .toArray(),
+      facilities.countDocuments(filter),
+    ]);
+
+    response
+      .set("Cache-Control", "private, no-store")
+      .json({ success: true, data: items.map(serializeFacility), total, page, limit });
+  } catch (error) {
+    next(error);
+  }
+});
+
+// Single facility by ID।
+router.get("/facilities/:id", async (request, response, next) => {
+  try {
+    const id = request.params.id;
+    if (typeof id !== "string" || !ObjectId.isValid(id)) {
+      response.status(400).json({ success: false, message: "Invalid facility ID." });
+      return;
+    }
+
+    const { db } = await getMongoConnection();
+    await ensureFacilityIndexes(db);
+    const facility = await db
+      .collection<FacilityDocument>(FACILITY_COLLECTION)
+      .findOne({ _id: new ObjectId(id) });
+    if (!facility) {
+      response.status(404).json({ success: false, message: "Facility not found." });
+      return;
+    }
+
+    response
+      .set("Cache-Control", "private, no-store")
+      .json({ success: true, data: serializeFacility(facility) });
+  } catch (error) {
+    next(error);
+  }
+});
+
+// Facility তৈরি — slug server-side generate, department IDs DB-এ validate।
+router.post("/facilities", async (request, response, next) => {
+  try {
+    const parsed = createFacilitySchema.safeParse(request.body);
+    if (!parsed.success) {
+      response.status(400).json({ success: false, message: "Invalid facility payload." });
+      return;
+    }
+
+    const adminId = request.authUser?.id;
+    if (!adminId || !ObjectId.isValid(adminId)) {
+      response.status(401).json({ success: false, message: "Authentication required." });
+      return;
+    }
+
+    const { db } = await getMongoConnection();
+    await ensureFacilityIndexes(db);
+
+    // Department IDs যাচাই — inactive বা অস্তিত্বহীন ID প্রত্যাখ্যান।
+    const { valid: validDeptIds, invalid: invalidDeptIds } = await validateDepartmentIds(
+      db,
+      parsed.data.departmentIds,
+    );
+    if (invalidDeptIds.length > 0) {
+      response.status(400).json({
+        success: false,
+        message: `Invalid or inactive department IDs: ${invalidDeptIds.join(", ")}.`,
+      });
+      return;
+    }
+
+    const now = new Date();
+    const adminObjectId = new ObjectId(adminId);
+    const facilityId = new ObjectId();
+    // Name থেকে ASCII slug তৈরি; Bangla বা non-ASCII-only name ফাঁকা slug দিলে
+    // facilityId-এর পুরো ২৪-char hex fallback ব্যবহার করি — ObjectId globally unique।
+    const nameSlug = generateSlug(parsed.data.name);
+    const slug = nameSlug !== "" ? nameSlug : facilityId.toHexString();
+    const facility: FacilityDocument = {
+      _id: facilityId,
+      name: parsed.data.name,
+      slug,
+      type: parsed.data.type,
+      ...(parsed.data.description !== undefined && { description: parsed.data.description }),
+      address: parsed.data.address,
+      city: parsed.data.city,
+      ...(parsed.data.phone !== undefined && { phone: parsed.data.phone }),
+      ...(parsed.data.email !== undefined && { email: parsed.data.email }),
+      ...(parsed.data.website !== undefined && { website: parsed.data.website }),
+      ...(parsed.data.logoUrl !== undefined && { logoUrl: parsed.data.logoUrl }),
+      departmentIds: validDeptIds,
+      status: "active",
+      createdBy: adminObjectId,
+      updatedBy: adminObjectId,
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    await db.collection<FacilityDocument>(FACILITY_COLLECTION).insertOne(facility);
+    response
+      .status(201)
+      .json({ success: true, data: serializeFacility(facility) });
+  } catch (error) {
+    // Slug unique index violation — concurrent duplicate creation নিরাপদে ধরি।
+    if (isDuplicateKeyError(error)) {
+      response.status(409).json({ success: false, message: "A facility with this slug already exists. Use a distinct name." });
+      return;
+    }
+    next(error);
+  }
+});
+
+// Partial profile update — name/type/slug অপরিবর্তিত থাকে।
+router.patch("/facilities/:id", async (request, response, next) => {
+  try {
+    const id = request.params.id;
+    const parsed = updateFacilitySchema.safeParse(request.body);
+    if (typeof id !== "string" || !ObjectId.isValid(id) || !parsed.success) {
+      response.status(400).json({ success: false, message: "Invalid facility update." });
+      return;
+    }
+
+    const adminId = request.authUser?.id;
+    if (!adminId || !ObjectId.isValid(adminId)) {
+      response.status(401).json({ success: false, message: "Authentication required." });
+      return;
+    }
+
+    const { db } = await getMongoConnection();
+    await ensureFacilityIndexes(db);
+
+    // Department IDs থাকলে যাচাই করি।
+    let resolvedDeptIds: ObjectId[] | undefined;
+    if (parsed.data.departmentIds !== undefined) {
+      const { valid, invalid } = await validateDepartmentIds(db, parsed.data.departmentIds);
+      if (invalid.length > 0) {
+        response.status(400).json({
+          success: false,
+          message: `Invalid or inactive department IDs: ${invalid.join(", ")}.`,
+        });
+        return;
+      }
+      resolvedDeptIds = valid;
+    }
+
+    // Update payload তৈরি — undefined field $set-এ রাখি না।
+    const setFields: Record<string, unknown> = { updatedBy: new ObjectId(adminId), updatedAt: new Date() };
+    for (const [key, value] of Object.entries(parsed.data)) {
+      if (key !== "departmentIds" && value !== undefined) setFields[key] = value;
+    }
+    if (resolvedDeptIds !== undefined) setFields.departmentIds = resolvedDeptIds;
+
+    const updated = await db
+      .collection<FacilityDocument>(FACILITY_COLLECTION)
+      .findOneAndUpdate(
+        { _id: new ObjectId(id) },
+        { $set: setFields },
+        { returnDocument: "after" },
+      );
+    if (!updated) {
+      response.status(404).json({ success: false, message: "Facility not found." });
+      return;
+    }
+
+    response.json({ success: true, data: serializeFacility(updated) });
+  } catch (error) {
+    // PATCH-এ slug পরিবর্তন হয় না, তবে defensive হিসেবে duplicate key ধরি।
+    if (isDuplicateKeyError(error)) {
+      response.status(409).json({ success: false, message: "A facility with this slug already exists. Use a distinct name." });
+      return;
+    }
+    next(error);
+  }
+});
+
+// Facility activate বা suspend।
+router.patch("/facilities/:id/status", async (request, response, next) => {
+  try {
+    const id = request.params.id;
+    const parsed = facilityStatusSchema.safeParse(request.body);
+    if (typeof id !== "string" || !ObjectId.isValid(id) || !parsed.success) {
+      response.status(400).json({ success: false, message: "Invalid facility status request." });
+      return;
+    }
+
+    const adminId = request.authUser?.id;
+    if (!adminId || !ObjectId.isValid(adminId)) {
+      response.status(401).json({ success: false, message: "Authentication required." });
+      return;
+    }
+
+    const { db } = await getMongoConnection();
+    await ensureFacilityIndexes(db);
+    const updated = await db
+      .collection<FacilityDocument>(FACILITY_COLLECTION)
+      .findOneAndUpdate(
+        { _id: new ObjectId(id) },
+        { $set: { status: parsed.data.status, updatedBy: new ObjectId(adminId), updatedAt: new Date() } },
+        { returnDocument: "after" },
+      );
+    if (!updated) {
+      response.status(404).json({ success: false, message: "Facility not found." });
+      return;
+    }
+
+    response.json({ success: true, status: updated.status });
+  } catch (error) {
+    next(error);
+  }
 });
 
 router.patch("/doctors/:id/badge", async (request, response, next) => {
