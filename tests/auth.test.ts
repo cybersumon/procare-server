@@ -3,7 +3,14 @@ import { once } from "node:events";
 import { test } from "node:test";
 
 import app from "../src/index.js";
-import { isActiveAccountStatus } from "../src/lib/auth.js";
+import {
+  canCreateAuthenticatedSession,
+  createEmailVerificationEmailHandler,
+  createEmailVerificationOptions,
+  isActiveAccountStatus,
+  isEmailVerified,
+} from "../src/lib/auth.js";
+import type { SmtpConfig } from "../src/config/env.js";
 import { isTokenVersionValid } from "../src/middleware/auth.middleware.js";
 
 test("Protected API security tests", async (context) => {
@@ -92,4 +99,173 @@ test("Token version validation handles legacy and revoked tokens", () => {
   assert.equal(isTokenVersionValid(1, 1), true);
   assert.equal(isTokenVersionValid("1", 1), false);
   assert.equal(isTokenVersionValid(null, 0), false);
+});
+
+test("email verification is required for password and protected-account access", () => {
+  assert.equal(isEmailVerified({ emailVerified: true }), true);
+  assert.equal(isEmailVerified({ emailVerified: false }), false);
+  assert.equal(isEmailVerified({}), false);
+  assert.equal(isEmailVerified(null), false);
+  assert.equal(isEmailVerified(undefined), false);
+  assert.equal(canCreateAuthenticatedSession({ accountStatus: "active", emailVerified: true }), true);
+  assert.equal(canCreateAuthenticatedSession({ accountStatus: "active", emailVerified: false }), false);
+  assert.equal(canCreateAuthenticatedSession({ accountStatus: "suspended", emailVerified: true }), false);
+});
+
+test("Better Auth verification options send on registration with a one-hour token", async () => {
+  let callbackCalled = false;
+  const options = createEmailVerificationOptions(async ({ user, url, token }) => {
+    callbackCalled = true;
+    assert.equal(user.email, "user@example.test");
+    assert.equal(url, "https://api.procare.test/api/auth/verify-email?token=mock-token");
+    assert.equal(token, "mock-token");
+  });
+
+  assert.equal(options.sendOnSignUp, true);
+  assert.equal(options.expiresIn, 3600);
+  await options.sendVerificationEmail({
+    user: { email: "user@example.test" },
+    url: "https://api.procare.test/api/auth/verify-email?token=mock-token",
+    token: "mock-token",
+  });
+  assert.equal(callbackCalled, true);
+});
+
+test("verification delivery is backgrounded, recipient-limited, and uses trusted callback URLs", async () => {
+  const smtpConfig: SmtpConfig = {
+    host: "smtp.example.test",
+    port: 587,
+    secure: false,
+    user: "mailer",
+    password: "test-password",
+    fromEmail: "support@example.test",
+    fromName: "ProCare",
+  };
+  const warnings: string[] = [];
+  let queuedTask: (() => Promise<void>) | undefined;
+  let recipientKey = "";
+  let delivered:
+    | { to: string; subject: string; text: string; html: string }
+    | undefined;
+  const callback = createEmailVerificationEmailHandler({
+    authUrl: "https://api.procare.test",
+    clientUrl: "https://app.procare.test",
+    expiresInSeconds: 3600,
+    getRecipientRule: () => ({ max: 3, windowSeconds: 900 }),
+    getSmtpConfig: () => smtpConfig,
+    consumeRecipientLimit: async (key) => {
+      recipientKey = key;
+      return { allowed: true, retryAfterSeconds: 900 };
+    },
+    scheduleBackgroundTask: (task) => {
+      queuedTask = task;
+    },
+    sendEmail: async (message) => {
+      delivered = message;
+    },
+    warn: (event) => warnings.push(event),
+  });
+
+  await callback({
+    user: { email: "Patient@example.test" },
+    url: "https://api.procare.test/api/auth/verify-email?token=mock-token&callbackURL=https%3A%2F%2Fapp.procare.test%2Fverify-email",
+    token: "mock-token",
+  });
+  assert.equal(recipientKey, "");
+  assert.equal(delivered, undefined);
+  assert.ok(queuedTask);
+  await queuedTask();
+
+  assert.equal(recipientKey, "email-verification:recipient:patient@example.test");
+  assert.equal(delivered?.to, "Patient@example.test");
+  assert.equal(delivered?.subject, "Verify your ProCare email address");
+  assert.match(delivered?.text ?? "", /expires in 60 minutes/);
+  assert.match(delivered?.text ?? "", /callbackURL=https%3A%2F%2Fapp\.procare\.test/);
+  assert.deepEqual(warnings, []);
+});
+
+test("verification callback rejects untrusted redirect origins and safely suppresses throttled recipients", async () => {
+  const smtpConfig: SmtpConfig = {
+    host: "smtp.example.test",
+    port: 587,
+    secure: false,
+    user: "mailer",
+    password: "test-password",
+    fromEmail: "support@example.test",
+    fromName: "ProCare",
+  };
+  const warnings: string[] = [];
+  let queuedTask: (() => Promise<void>) | undefined;
+  let delivered = false;
+  let allowRecipient = false;
+  const callback = createEmailVerificationEmailHandler({
+    authUrl: "https://api.procare.test",
+    clientUrl: "https://app.procare.test",
+    expiresInSeconds: 3600,
+    getRecipientRule: () => ({ max: 3, windowSeconds: 900 }),
+    getSmtpConfig: () => smtpConfig,
+    consumeRecipientLimit: async () => ({
+      allowed: allowRecipient,
+      retryAfterSeconds: 120,
+    }),
+    scheduleBackgroundTask: (task) => {
+      queuedTask = task;
+    },
+    sendEmail: async () => {
+      delivered = true;
+    },
+    warn: (event) => warnings.push(event),
+  });
+
+  allowRecipient = true;
+  await callback({
+    user: { email: "private@example.test" },
+    url: "https://api.procare.test/api/auth/verify-email?token=mock-token&callbackURL=https%3A%2F%2Fevil.example%2F",
+    token: "mock-token",
+  });
+  await queuedTask?.();
+  assert.equal(delivered, false);
+  assert.equal(warnings.length, 1);
+  assert.equal(warnings[0]?.includes("private@example.test"), false);
+  assert.equal(warnings[0]?.includes("mock-token"), false);
+
+  warnings.length = 0;
+  allowRecipient = false;
+  await callback({
+    user: { email: "private@example.test" },
+    url: "https://api.procare.test/api/auth/verify-email?token=mock-token",
+    token: "mock-token",
+  });
+  await queuedTask?.();
+  assert.equal(delivered, false);
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0] ?? "", /rate limit/i);
+});
+
+test("already verified provider identities skip verification email delivery", async () => {
+  let scheduled = false;
+  let recipientQuotaChecked = false;
+  const callback = createEmailVerificationEmailHandler({
+    authUrl: "https://api.procare.test",
+    clientUrl: "https://app.procare.test",
+    expiresInSeconds: 3600,
+    getRecipientRule: () => ({ max: 3, windowSeconds: 900 }),
+    getSmtpConfig: () => undefined,
+    consumeRecipientLimit: async () => {
+      recipientQuotaChecked = true;
+      return { allowed: true, retryAfterSeconds: 900 };
+    },
+    scheduleBackgroundTask: () => {
+      scheduled = true;
+    },
+  });
+
+  await callback({
+    user: { email: "verified@example.test", emailVerified: true },
+    url: "https://api.procare.test/api/auth/verify-email?token=mock-token",
+    token: "mock-token",
+  });
+
+  assert.equal(scheduled, false);
+  assert.equal(recipientQuotaChecked, false);
 });

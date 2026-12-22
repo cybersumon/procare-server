@@ -6,6 +6,7 @@ import { z } from "zod";
 
 import { getMongoConnection } from "../config/database.js";
 import { getAuth } from "../lib/auth.js";
+import { flushBackgroundTasks } from "../lib/password-reset.js";
 
 const seedSchema = z.object({
   ADMIN_EMAIL: z.email(),
@@ -48,6 +49,8 @@ async function seedAdmin(): Promise<string> {
   if (update.modifiedCount !== 1) {
     throw new Error("Admin seed failed after registration; inspect the account before retrying.");
   }
+  // Seed করা admin-ও verification ছাড়া access পাবে না; connection বন্ধের আগে queued mail শেষ করি।
+  await flushBackgroundTasks();
   return "Admin account created.";
 }
 

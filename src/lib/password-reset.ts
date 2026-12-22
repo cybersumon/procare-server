@@ -32,13 +32,13 @@ export interface PasswordResetEmailHandlerDependencies {
   warn?: (event: string) => void;
 }
 
-export interface PasswordResetBackgroundRuntime {
+export interface BackgroundTaskRuntime {
   isVercel: boolean;
   waitUntil: (task: Promise<void>) => void;
   deferLocal: (callback: () => void) => void;
 }
 
-const defaultBackgroundRuntime: PasswordResetBackgroundRuntime = {
+const defaultBackgroundRuntime: BackgroundTaskRuntime = {
   isVercel: process.env.VERCEL === "1",
   waitUntil,
   deferLocal: (callback) => {
@@ -46,25 +46,51 @@ const defaultBackgroundRuntime: PasswordResetBackgroundRuntime = {
   },
 };
 
-export function schedulePasswordResetTask(
+const pendingBackgroundTasks = new Set<Promise<void>>();
+
+function trackBackgroundTask(task: Promise<void>): Promise<void> {
+  pendingBackgroundTasks.add(task);
+  void task.then(
+    () => pendingBackgroundTasks.delete(task),
+    () => pendingBackgroundTasks.delete(task),
+  );
+  return task;
+}
+
+export async function flushBackgroundTasks(): Promise<void> {
+  while (pendingBackgroundTasks.size > 0) {
+    await Promise.all([...pendingBackgroundTasks]);
+  }
+}
+
+// CLI seeding-এ connection বন্ধের আগে queued mail শেষ করি; Vercel request response না আটকে invocation ধরে রাখে।
+export function scheduleBackgroundTask(
   task: () => Promise<void>,
   warn: (event: string) => void = (event) => console.warn(event),
-  runtime: PasswordResetBackgroundRuntime = defaultBackgroundRuntime,
+  runtime: BackgroundTaskRuntime = defaultBackgroundRuntime,
 ): void {
-  const reportFailure = () => warn("Password reset background task failed.");
+  const reportFailure = () => warn("Background email task failed.");
 
   if (!runtime.isVercel) {
+    let finishTask = () => {};
+    trackBackgroundTask(
+      new Promise<void>((resolve) => {
+        finishTask = resolve;
+      }),
+    );
     runtime.deferLocal(() => {
-      void Promise.resolve().then(task).catch(reportFailure);
+      void Promise.resolve().then(task).catch(reportFailure).then(finishTask);
     });
     return;
   }
 
-  const scheduledTask = Promise.resolve().then(task).catch(reportFailure);
+  const scheduledTask = trackBackgroundTask(
+    Promise.resolve().then(task).catch(reportFailure),
+  );
   try {
     runtime.waitUntil(scheduledTask);
   } catch {
-    warn("Password reset background scheduling failed.");
+    warn("Background email scheduling failed.");
     runtime.deferLocal(() => {
       void scheduledTask;
     });
@@ -78,7 +104,7 @@ export function createPasswordResetEmailHandler(
   const sendEmail = dependencies.sendEmail ?? sendProCareEmail;
   const schedule =
     dependencies.scheduleBackgroundTask ??
-    ((task: () => Promise<void>) => schedulePasswordResetTask(task, warn));
+    ((task: () => Promise<void>) => scheduleBackgroundTask(task, warn));
 
   const deliver = async ({ user, token }: { user: PasswordResetRecipient; token: string }) => {
     let recipientLimit: RateLimitDecision;

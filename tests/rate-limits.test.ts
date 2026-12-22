@@ -10,6 +10,7 @@ import { parseRateLimitConfig } from "../src/config/env.js";
 import {
   consumeRateLimit,
   createAccountRateLimitPolicy,
+  createEmailVerificationRecipientKey,
   createRateLimitMiddleware,
   getTrustedClientIp,
   resolveAuthRateLimitPolicy,
@@ -182,6 +183,14 @@ test("trusted client IP ignores forwarded headers outside Vercel and rejects amb
     ),
     "198.51.100.10",
   );
+});
+
+test("email verification recipient limits use a normalized, isolated key", () => {
+  assert.equal(
+    createEmailVerificationRecipientKey("  Patient@Example.test "),
+    "email-verification:recipient:patient@example.test",
+  );
+  assert.throws(() => createEmailVerificationRecipientKey("  "), /recipient/i);
 });
 
 test("auth policies isolate strict endpoints while retaining the OAuth callback baseline", () => {

@@ -3,6 +3,7 @@ import { createRemoteJWKSet, jwtVerify } from "jose";
 
 import { getAuthConfig } from "../config/env.js";
 import { getDatabase } from "../config/database.js";
+import { isEmailVerified } from "../lib/auth.js";
 import { ObjectId } from "mongodb";
 
 import type { UserRole } from "../types/express.js";
@@ -85,6 +86,14 @@ export const requireAuth: RequestHandler = async (
             response.status(401).json({
                 success: false,
                 message: "User account not found.",
+            });
+            return;
+        }
+
+        if (!isEmailVerified(user)) {
+            response.status(403).json({
+                success: false,
+                message: "Email verification required.",
             });
             return;
         }

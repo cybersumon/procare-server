@@ -236,6 +236,12 @@ export function createPasswordResetRecipientKey(email: string): string {
   return `password-reset:recipient:${normalizedEmail}`;
 }
 
+export function createEmailVerificationRecipientKey(email: string): string {
+  const normalizedEmail = email.trim().toLowerCase();
+  if (!normalizedEmail) throw new Error("Email verification recipient is required.");
+  return `email-verification:recipient:${normalizedEmail}`;
+}
+
 export function resolveAuthRateLimitPolicy(
   method: string,
   path: string,

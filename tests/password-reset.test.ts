@@ -8,8 +8,9 @@ import {
 } from "../src/lib/auth.js";
 import {
   createPasswordResetEmailHandler,
-  schedulePasswordResetTask,
-  type PasswordResetBackgroundRuntime,
+  flushBackgroundTasks,
+  scheduleBackgroundTask,
+  type BackgroundTaskRuntime,
 } from "../src/lib/password-reset.js";
 import { createSmtpTransportOptions } from "../src/lib/email.js";
 import type { SmtpConfig } from "../src/config/env.js";
@@ -171,6 +172,7 @@ test("SMTP transport bounds setup, greeting, and idle socket time while validati
     host: smtpConfig.host,
     port: smtpConfig.port,
     secure: smtpConfig.secure,
+    requireTLS: true,
     connectionTimeout: 10_000,
     greetingTimeout: 10_000,
     socketTimeout: 20_000,
@@ -179,14 +181,14 @@ test("SMTP transport bounds setup, greeting, and idle socket time while validati
   });
 });
 
-test("password reset schedules after-response work locally and registers Vercel waitUntil", async () => {
+test("background work schedules locally and registers Vercel waitUntil", async () => {
   let localCallback: (() => void) | undefined;
   let localTaskCompleted = false;
   let finishLocalTask = () => {};
   const localTask = new Promise<void>((resolve) => {
     finishLocalTask = resolve;
   });
-  const localRuntime: PasswordResetBackgroundRuntime = {
+  const localRuntime: BackgroundTaskRuntime = {
     isVercel: false,
     waitUntil: () => {
       assert.fail("Local Express must not use Vercel waitUntil.");
@@ -196,7 +198,7 @@ test("password reset schedules after-response work locally and registers Vercel 
     },
   };
 
-  schedulePasswordResetTask(
+  scheduleBackgroundTask(
     async () => {
       localTaskCompleted = true;
       finishLocalTask();
@@ -210,7 +212,7 @@ test("password reset schedules after-response work locally and registers Vercel 
   assert.equal(localTaskCompleted, true);
 
   let vercelTask: Promise<void> | undefined;
-  const vercelRuntime: PasswordResetBackgroundRuntime = {
+  const vercelRuntime: BackgroundTaskRuntime = {
     isVercel: true,
     waitUntil: (task) => {
       vercelTask = task;
@@ -221,7 +223,7 @@ test("password reset schedules after-response work locally and registers Vercel 
   };
   let vercelTaskCompleted = false;
 
-  schedulePasswordResetTask(
+  scheduleBackgroundTask(
     async () => {
       vercelTaskCompleted = true;
     },
@@ -233,6 +235,46 @@ test("password reset schedules after-response work locally and registers Vercel 
   assert.equal(vercelTaskCompleted, false);
   await vercelTask;
   assert.equal(vercelTaskCompleted, true);
+});
+
+test("background task flush waits for seed mail before database cleanup", async () => {
+  let localCallback: (() => void) | undefined;
+  let finishWork = () => {};
+  const workGate = new Promise<void>((resolve) => {
+    finishWork = resolve;
+  });
+  let workCompleted = false;
+  let flushCompleted = false;
+  const localRuntime: BackgroundTaskRuntime = {
+    isVercel: false,
+    waitUntil: () => {
+      assert.fail("Local Express must not use Vercel waitUntil.");
+    },
+    deferLocal: (callback) => {
+      localCallback = callback;
+    },
+  };
+
+  scheduleBackgroundTask(
+    async () => {
+      await workGate;
+      workCompleted = true;
+    },
+    () => assert.fail("Successful background work must not warn."),
+    localRuntime,
+  );
+  const flush = flushBackgroundTasks().then(() => {
+    flushCompleted = true;
+  });
+
+  localCallback?.();
+  await Promise.resolve();
+  assert.equal(workCompleted, false);
+  assert.equal(flushCompleted, false);
+  finishWork();
+  await flush;
+  assert.equal(workCompleted, true);
+  assert.equal(flushCompleted, true);
 });
 
 test("password reset revokes JWT versions using an atomic MongoDB increment", async () => {
@@ -292,6 +334,7 @@ test("native reset options expire tokens, revoke sessions, and await JWT invalid
   } as unknown as Db;
   const options = createPasswordResetEmailAndPasswordOptions(db, async () => {});
 
+  assert.equal(options.requireEmailVerification, true);
   assert.equal(options.resetPasswordTokenExpiresIn, 3600);
   assert.equal(options.revokeSessionsOnPasswordReset, true);
   const resetHook = options.onPasswordReset({ user: { id: new ObjectId().toHexString() } });
