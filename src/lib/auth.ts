@@ -1,10 +1,15 @@
 import { betterAuth } from "better-auth";
 import { mongodbAdapter } from "better-auth/adapters/mongodb";
 import { jwt } from "better-auth/plugins";
+import { ObjectId, type Db } from "mongodb";
 
 import { getMongoConnection } from "../config/database.js";
-import { getAuthConfig } from "../config/env.js";
-import { ObjectId } from "mongodb";
+import { getAuthConfig, getSmtpConfig } from "../config/env.js";
+import {
+  consumeRateLimit,
+  getConfiguredRateLimitConfig,
+} from "./rate-limits.js";
+import { createPasswordResetEmailHandler } from "./password-reset.js";
 
 // Suspended বা অনুপস্থিত account-এর জন্য session তৈরি বন্ধ রাখতে status যাচাই করি।
 export function isActiveAccountStatus(
@@ -15,12 +20,52 @@ export function isActiveAccountStatus(
   return (accountStatus ?? "active") === "active";
 }
 
+export async function incrementPasswordResetTokenVersion(
+  db: Db,
+  userId: string,
+): Promise<void> {
+  if (!ObjectId.isValid(userId)) {
+    throw new Error("Password reset returned an invalid user ID.");
+  }
+
+  const result = await db.collection("user").updateOne(
+    { _id: new ObjectId(userId) },
+    { $inc: { tokenVersion: 1 }, $set: { updatedAt: new Date() } },
+  );
+  if (result.matchedCount !== 1) {
+    throw new Error("Password reset user account was not found for token revocation.");
+  }
+}
+
+export function createPasswordResetEmailAndPasswordOptions(
+  db: Db,
+  sendResetPassword: (input: { user: { email: string }; token: string }) => Promise<void>,
+) {
+  // Better Auth native flow token expiry/single-use ও session revoke সামলায়; JWT invalidation এই hook-এ await করি।
+  return {
+    enabled: true,
+    minPasswordLength: 8,
+    resetPasswordTokenExpiresIn: 3600,
+    revokeSessionsOnPasswordReset: true,
+    sendResetPassword,
+    onPasswordReset: async ({ user }: { user: { id: string } }) =>
+      incrementPasswordResetTokenVersion(db, user.id),
+  };
+}
+
 // Better Auth instance তৈরি করার function
 async function createAuth() {
   const config = getAuthConfig();
 
   // বিদ্যমান MongoDB connection পুনরায় ব্যবহার
   const { client, db } = await getMongoConnection();
+  const sendPasswordResetEmail = createPasswordResetEmailHandler({
+    clientUrl: config.CLIENT_URL,
+    tokenExpiresInSeconds: 3600,
+    getRecipientRule: () => getConfiguredRateLimitConfig().passwordResetRecipient,
+    getSmtpConfig,
+    consumeRecipientLimit: (key, rule) => consumeRateLimit(db, key, rule),
+  });
 
   return betterAuth({
     appName: "ProCare",
@@ -61,10 +106,12 @@ async function createAuth() {
     },
 
     // Email এবং Password Authentication
-    emailAndPassword: {
-      enabled: true,
-      minPasswordLength: 8,
-    },
+    emailAndPassword: createPasswordResetEmailAndPasswordOptions(
+      db,
+      async ({ user, token }) => {
+        sendPasswordResetEmail({ user: { email: user.email }, token });
+      },
+    ),
 
     // অনুমোদিত Frontend URL
     trustedOrigins: [config.CLIENT_URL],

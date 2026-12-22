@@ -180,6 +180,87 @@ export function getGeminiConfig(): GeminiConfig {
   };
 }
 
+const smtpConfigSchema = z.object({
+  SMTP_HOST: z.preprocess(
+    (value) => (typeof value === "string" && !value.trim() ? undefined : value),
+    z.string().trim().min(1).max(255).optional(),
+  ),
+  SMTP_PORT: z.preprocess(
+    (value) => (typeof value === "string" && !value.trim() ? undefined : value),
+    z.coerce.number().int().min(1).max(65535).default(587),
+  ),
+  SMTP_SECURE: z.preprocess(
+    (value) => (typeof value === "string" && !value.trim() ? undefined : value),
+    z.enum(["true", "false"]).transform((value) => value === "true").optional(),
+  ),
+  SMTP_USER: z.preprocess(
+    (value) => (typeof value === "string" && !value.trim() ? undefined : value),
+    z.string().trim().min(1).optional(),
+  ),
+  SMTP_PASSWORD: z.preprocess(
+    (value) => (typeof value === "string" && !value.trim() ? undefined : value),
+    z.string().min(1).optional(),
+  ),
+  SMTP_FROM_EMAIL: z.preprocess(
+    (value) => (typeof value === "string" && !value.trim() ? undefined : value),
+    z.email().optional(),
+  ),
+  SMTP_FROM_NAME: z.preprocess(
+    (value) => (typeof value === "string" && !value.trim() ? undefined : value),
+    z.string().trim().min(1).max(100).default("ProCare"),
+  ),
+});
+
+export interface SmtpConfig {
+  host: string;
+  port: number;
+  secure: boolean;
+  user?: string;
+  password?: string;
+  fromEmail: string;
+  fromName: string;
+}
+
+export function parseSmtpConfig(
+  environment: Record<string, string | undefined> = process.env,
+): SmtpConfig | undefined {
+  const result = smtpConfigSchema.safeParse(environment);
+  if (!result.success) {
+    const fields = [...new Set(result.error.issues.map((issue) => issue.path[0]))];
+    throw new Error(`SMTP configuration is invalid: ${fields.join(", ")}.`);
+  }
+
+  const {
+    SMTP_HOST: host,
+    SMTP_PORT: port,
+    SMTP_SECURE: secure,
+    SMTP_USER: user,
+    SMTP_PASSWORD: password,
+    SMTP_FROM_EMAIL: fromEmail,
+    SMTP_FROM_NAME: fromName,
+  } = result.data;
+  const anySmtpSetting = Boolean(host || user || password || fromEmail);
+  if (!anySmtpSetting) return undefined;
+  if (!host || !fromEmail || Boolean(user) !== Boolean(password)) {
+    throw new Error("SMTP configuration is incomplete: SMTP_HOST, SMTP_FROM_EMAIL, SMTP_USER, or SMTP_PASSWORD.");
+  }
+
+  return {
+    host,
+    port,
+    secure: secure ?? port === 465,
+    ...(user ? { user } : {}),
+    ...(password ? { password } : {}),
+    fromEmail,
+    fromName,
+  };
+}
+
+export function getSmtpConfig(): SmtpConfig | undefined {
+  loadDotenv({ quiet: true });
+  return parseSmtpConfig();
+}
+
 const rateLimitConfigSchema = z.object({
   RATE_LIMIT_AUTH_DEFAULT_MAX: z.coerce.number().int().min(1).max(10000).default(100),
   RATE_LIMIT_AUTH_DEFAULT_WINDOW_SECONDS: z.coerce.number().int().min(1).max(86400).default(10),
@@ -189,6 +270,8 @@ const rateLimitConfigSchema = z.object({
   RATE_LIMIT_REGISTER_WINDOW_SECONDS: z.coerce.number().int().min(1).max(86400).default(900),
   RATE_LIMIT_PASSWORD_RESET_MAX: z.coerce.number().int().min(1).max(10000).default(3),
   RATE_LIMIT_PASSWORD_RESET_WINDOW_SECONDS: z.coerce.number().int().min(1).max(86400).default(900),
+  RATE_LIMIT_PASSWORD_RESET_RECIPIENT_MAX: z.coerce.number().int().min(1).max(10000).default(3),
+  RATE_LIMIT_PASSWORD_RESET_RECIPIENT_WINDOW_SECONDS: z.coerce.number().int().min(1).max(86400).default(900),
   RATE_LIMIT_VERIFICATION_RESEND_MAX: z.coerce.number().int().min(1).max(10000).default(3),
   RATE_LIMIT_VERIFICATION_RESEND_WINDOW_SECONDS: z.coerce.number().int().min(1).max(86400).default(900),
   RATE_LIMIT_DOCTOR_SEARCH_MAX: z.coerce.number().int().min(1).max(10000).default(60),
@@ -204,6 +287,7 @@ export interface RateLimitConfig {
   login: { max: number; windowSeconds: number };
   registration: { max: number; windowSeconds: number };
   passwordReset: { max: number; windowSeconds: number };
+  passwordResetRecipient: { max: number; windowSeconds: number };
   verificationResend: { max: number; windowSeconds: number };
   doctorSearch: { max: number; windowSeconds: number };
   contactTicket: { max: number; windowSeconds: number };
@@ -235,6 +319,10 @@ export function parseRateLimitConfig(
     passwordReset: {
       max: result.data.RATE_LIMIT_PASSWORD_RESET_MAX,
       windowSeconds: result.data.RATE_LIMIT_PASSWORD_RESET_WINDOW_SECONDS,
+    },
+    passwordResetRecipient: {
+      max: result.data.RATE_LIMIT_PASSWORD_RESET_RECIPIENT_MAX,
+      windowSeconds: result.data.RATE_LIMIT_PASSWORD_RESET_RECIPIENT_WINDOW_SECONDS,
     },
     verificationResend: {
       max: result.data.RATE_LIMIT_VERIFICATION_RESEND_MAX,

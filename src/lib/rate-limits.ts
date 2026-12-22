@@ -230,6 +230,12 @@ export function createAccountRateLimitPolicy(
   };
 }
 
+export function createPasswordResetRecipientKey(email: string): string {
+  const normalizedEmail = email.trim().toLowerCase();
+  if (!normalizedEmail) throw new Error("Password reset recipient email is required.");
+  return `password-reset:recipient:${normalizedEmail}`;
+}
+
 export function resolveAuthRateLimitPolicy(
   method: string,
   path: string,
