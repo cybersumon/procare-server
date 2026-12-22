@@ -23,9 +23,7 @@ import {
   serializePublicReview,
 } from "../lib/reviews.js";
 import {
-  ensureScheduleIndexes,
-  getTodayDhakaDate,
-  SCHEDULE_COLLECTION,
+  listPublicAvailableSlots,
   slotDateQuerySchema,
 } from "../lib/slots.js";
 import { requireAuth } from "../middleware/auth.middleware.js";
@@ -200,7 +198,7 @@ router.get("/:id/slots", async (request, response, next) => {
 
     const doctorObjectId = new ObjectId(id);
     const { db } = await getMongoConnection();
-    await Promise.all([ensureDoctorIndexes(db), ensureScheduleIndexes(db)]);
+    await ensureDoctorIndexes(db);
 
     const [eligibleDoctor] = await db
       .collection(DOCTOR_COLLECTION)
@@ -240,53 +238,7 @@ router.get("/:id/slots", async (request, response, next) => {
     }
 
     const now = new Date();
-    const todayDhaka = getTodayDhakaDate(now);
-    const scheduleFilter: Record<string, unknown> = {
-      doctorId: doctorObjectId,
-      localDate: { $gte: todayDhaka },
-    };
-
-    if (parsedQuery.data.localDate) {
-      scheduleFilter.localDate = parsedQuery.data.localDate;
-    } else if (parsedQuery.data.from || parsedQuery.data.to) {
-      const range: Record<string, string> = { $gte: todayDhaka };
-      if (parsedQuery.data.from && parsedQuery.data.from > todayDhaka) range.$gte = parsedQuery.data.from;
-      if (parsedQuery.data.to) range.$lte = parsedQuery.data.to;
-      scheduleFilter.localDate = range;
-    }
-
-    const schedules = await db
-      .collection(SCHEDULE_COLLECTION)
-      .find(scheduleFilter)
-      .sort({ localDate: 1 })
-      .toArray();
-
-    const availableSlots = schedules.flatMap((schedule) => {
-      const slotsList = Array.isArray(schedule.slots) ? schedule.slots : [];
-      return slotsList
-        .filter((slot): slot is Record<string, unknown> => {
-          if (typeof slot !== "object" || slot === null) return false;
-          const startAt = slot.startAt instanceof Date ? slot.startAt : new Date(String(slot.startAt));
-          if (Number.isNaN(startAt.getTime()) || startAt.getTime() <= now.getTime()) return false;
-          if (slot.state === "available") return true;
-          if (slot.state === "held" && slot.expiresAt) {
-            const expiresAt = slot.expiresAt instanceof Date ? slot.expiresAt : new Date(String(slot.expiresAt));
-            return !Number.isNaN(expiresAt.getTime()) && expiresAt.getTime() <= now.getTime();
-          }
-          return false;
-        })
-        .map((slot) => ({
-          slotId: slot.slotId,
-          localDate: schedule.localDate,
-          start: slot.start,
-          end: slot.end,
-          startAt: slot.startAt,
-          endAt: slot.endAt,
-          fee: slot.fee,
-          mode: slot.mode,
-          state: "available" as const,
-        }));
-    });
+    const availableSlots = await listPublicAvailableSlots(db, doctorObjectId, parsedQuery.data, now);
 
     response.json({ success: true, data: availableSlots });
   } catch (error) {

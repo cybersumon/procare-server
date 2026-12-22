@@ -129,3 +129,53 @@ export function getImgBBApiKey(): string | undefined {
   }
   return result.data.IMGBB_API_KEY;
 }
+
+const geminiConfigSchema = z.object({
+  GEMINI_API_KEY: z.preprocess(
+    (value) => (typeof value === "string" && !value.trim() ? undefined : value),
+    z.string().trim().min(1).optional(),
+  ),
+  GEMINI_MODEL: z
+    .string()
+    .trim()
+    .min(1)
+    .max(100)
+    .regex(/^[A-Za-z0-9._-]+$/)
+    .default("gemini-3.8-flash"),
+  GEMINI_TIMEOUT_MS: z.preprocess(
+    (value) => (typeof value === "string" && !value.trim() ? undefined : value),
+    z.coerce.number().int().min(1000).max(30000).default(10000),
+  ),
+  GEMINI_PATIENT_DAILY_LIMIT: z.preprocess(
+    (value) => (typeof value === "string" && !value.trim() ? undefined : value),
+    z.coerce.number().int().min(1).max(1000).default(5),
+  ),
+  GEMINI_GLOBAL_DAILY_LIMIT: z.preprocess(
+    (value) => (typeof value === "string" && !value.trim() ? undefined : value),
+    z.coerce.number().int().min(1).max(100000).default(30),
+  ),
+});
+
+export interface GeminiConfig {
+  apiKey: string | undefined;
+  model: string;
+  timeoutMs: number;
+  patientDailyLimit: number;
+  globalDailyLimit: number;
+}
+
+export function getGeminiConfig(): GeminiConfig {
+  loadDotenv({ quiet: true });
+  const result = geminiConfigSchema.safeParse(process.env);
+  if (!result.success) {
+    throw new Error("Gemini configuration is invalid: GEMINI_API_KEY, GEMINI_MODEL, or GEMINI_TIMEOUT_MS.");
+  }
+
+  return {
+    apiKey: result.data.GEMINI_API_KEY,
+    model: result.data.GEMINI_MODEL,
+    timeoutMs: result.data.GEMINI_TIMEOUT_MS,
+    patientDailyLimit: result.data.GEMINI_PATIENT_DAILY_LIMIT,
+    globalDailyLimit: result.data.GEMINI_GLOBAL_DAILY_LIMIT,
+  };
+}
