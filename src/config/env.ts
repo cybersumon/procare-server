@@ -354,3 +354,71 @@ export function getRateLimitConfig(): RateLimitConfig {
   loadDotenv({ quiet: true });
   return parseRateLimitConfig();
 }
+
+const demoSeedConfigSchema = z.object({
+  DEMO_MONGODB_URI: z.string().trim().regex(/^mongodb(?:\+srv)?:\/\//),
+  DEMO_MONGODB_DB_NAME: z.literal("procare_demo"),
+  DEMO_BETTER_AUTH_SECRET: z.string().min(32),
+  DEMO_BETTER_AUTH_URL: z.url(),
+  DEMO_ADMIN_EMAIL: z.email(),
+  DEMO_ADMIN_PASSWORD: z.string().min(8),
+  DEMO_OPERATOR_PASSWORD: z.string().min(8),
+  DEMO_PATIENT_PASSWORD: z.string().min(8),
+  DEMO_DOCTOR_PASSWORD: z.string().min(8),
+  DEMO_SEED_CONFIRM: z.string().optional(),
+  NODE_ENV: z.string().optional(),
+});
+
+export interface DemoSeedConfig {
+  mongodbUri: string;
+  databaseName: "procare_demo";
+  betterAuthSecret: string;
+  betterAuthUrl: string;
+  adminEmail: string;
+  adminPassword: string;
+  operatorPassword: string;
+  patientPassword: string;
+  doctorPassword: string;
+  confirmation: string | undefined;
+}
+
+export function parseDemoSeedConfig(
+  environment: Record<string, string | undefined> = process.env,
+): DemoSeedConfig {
+  const parsed = demoSeedConfigSchema.safeParse(environment);
+  if (!parsed.success) {
+    const fields = [...new Set(parsed.error.issues.map((issue) => issue.path[0]))];
+    throw new Error(`Demo seed configuration missing or invalid: ${fields.join(", ")}.`);
+  }
+
+  if (parsed.data.NODE_ENV === "production") {
+    throw new Error("Demo seeding is disabled when NODE_ENV is production.");
+  }
+
+  const targetHost = new URL(parsed.data.DEMO_MONGODB_URI).hostname
+    .replace(/^\[|\]$/g, "")
+    .toLowerCase();
+  const isLoopback = targetHost === "localhost" || targetHost === "127.0.0.1" || targetHost === "::1";
+  const looksLikeProduction = /(^|[.-])(prod|production)([.-]|$)/.test(targetHost);
+  if (looksLikeProduction || (!isLoopback && !targetHost.includes("demo"))) {
+    throw new Error("Demo MongoDB target must be an isolated demo host.");
+  }
+
+  return {
+    mongodbUri: parsed.data.DEMO_MONGODB_URI,
+    databaseName: parsed.data.DEMO_MONGODB_DB_NAME,
+    betterAuthSecret: parsed.data.DEMO_BETTER_AUTH_SECRET,
+    betterAuthUrl: parsed.data.DEMO_BETTER_AUTH_URL,
+    adminEmail: parsed.data.DEMO_ADMIN_EMAIL.trim().toLowerCase(),
+    adminPassword: parsed.data.DEMO_ADMIN_PASSWORD,
+    operatorPassword: parsed.data.DEMO_OPERATOR_PASSWORD,
+    patientPassword: parsed.data.DEMO_PATIENT_PASSWORD,
+    doctorPassword: parsed.data.DEMO_DOCTOR_PASSWORD,
+    confirmation: parsed.data.DEMO_SEED_CONFIRM,
+  };
+}
+
+export function getDemoSeedConfig(): DemoSeedConfig {
+  loadDotenv({ quiet: true });
+  return parseDemoSeedConfig();
+}
