@@ -71,7 +71,6 @@ import {
   membershipListQuerySchema,
   serializeMembership,
   transitionMembershipStatus,
-  listActiveDoctorUserIds,
   type FacilityMembershipDocument,
 } from "../lib/facility-memberships.js";
 import {

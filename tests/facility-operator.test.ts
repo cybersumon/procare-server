@@ -1202,7 +1202,7 @@ async function startRouteServer(
   return `http://127.0.0.1:${address.port}`;
 }
 
-function seedRouteData(db: Db) {
+function seedRouteData() {
   const facilityId = new ObjectId();
   const otherFacilityId = new ObjectId();
   const operatorId = new ObjectId();
@@ -1253,7 +1253,7 @@ function seedRouteData(db: Db) {
 
 test("route: operator cannot access another facility (403)", async (context) => {
   const { db, client } = createRouteMemoryDb();
-  const data = seedRouteData(db);
+  const data = seedRouteData();
   await db.collection(FACILITY_COLLECTION).insertOne(data.facility);
   await db.collection(FACILITY_COLLECTION).insertOne(data.otherFacility);
   await db.collection(FACILITY_MEMBERSHIP_COLLECTION).insertOne(data.membership);
@@ -1270,7 +1270,7 @@ test("route: operator cannot access another facility (403)", async (context) => 
 
 test("route: admin cannot approve or reject another facility's request (404)", async (context) => {
   const { db, client } = createRouteMemoryDb();
-  const data = seedRouteData(db);
+  const data = seedRouteData();
   await db.collection(FACILITY_COLLECTION).insertOne(data.facility);
   await db.collection(FACILITY_COLLECTION).insertOne(data.otherFacility);
   await db.collection(FACILITY_CHANGE_REQUEST_COLLECTION).insertOne(data.request);
@@ -1304,7 +1304,7 @@ test("route: admin cannot approve or reject another facility's request (404)", a
 
 test("route: wrong role is forbidden (403) and missing auth is 401", async (context) => {
   const { db, client } = createRouteMemoryDb();
-  const data = seedRouteData(db);
+  const data = seedRouteData();
   const base = await startRouteServer(context, {
     role: "user", userId: data.operatorId, db, client,
   });
@@ -1327,7 +1327,7 @@ test("route: wrong role is forbidden (403) and missing auth is 401", async (cont
 
 test("route: nonexistent facility and request IDs return 404", async (context) => {
   const { db, client } = createRouteMemoryDb();
-  const data = seedRouteData(db);
+  const data = seedRouteData();
   await db.collection(FACILITY_COLLECTION).insertOne(data.facility);
   const base = await startRouteServer(context, {
     role: "admin", userId: data.adminId, db, client,
@@ -1351,7 +1351,7 @@ test("route: nonexistent facility and request IDs return 404", async (context) =
 
 test("route: approve succeeds, duplicate approve/reject return 409", async (context) => {
   const { db, client } = createRouteMemoryDb();
-  const data = seedRouteData(db);
+  const data = seedRouteData();
   await db.collection(FACILITY_COLLECTION).insertOne(data.facility);
   await db.collection(FACILITY_CHANGE_REQUEST_COLLECTION).insertOne(data.request);
   const base = await startRouteServer(context, {
@@ -1383,7 +1383,7 @@ test("route: approve succeeds, duplicate approve/reject return 409", async (cont
 
 test("route: stale originalValues returns 409 and leaves request pending", async (context) => {
   const { db, client } = createRouteMemoryDb();
-  const data = seedRouteData(db);
+  const data = seedRouteData();
   await db.collection(FACILITY_COLLECTION).insertOne({ ...data.facility, name: "Changed Elsewhere" });
   await db.collection(FACILITY_CHANGE_REQUEST_COLLECTION).insertOne(data.request);
   const base = await startRouteServer(context, {
@@ -1405,7 +1405,7 @@ test("route: stale originalValues returns 409 and leaves request pending", async
 
 test("route: independent field requests both approve; same-field second conflicts", async (context) => {
   const { db, client } = createRouteMemoryDb();
-  const data = seedRouteData(db);
+  const data = seedRouteData();
   const now = new Date();
   const requestB = {
     ...data.request,
@@ -1448,7 +1448,7 @@ test("route: independent field requests both approve; same-field second conflict
 
 test("route: nullable originalValues approve succeeds", async (context) => {
   const { db, client } = createRouteMemoryDb();
-  const data = seedRouteData(db);
+  const data = seedRouteData();
   const request = {
     ...data.request,
     proposedChanges: { website: "https://clinic.example" },
@@ -1472,7 +1472,7 @@ test("route: nullable originalValues approve succeeds", async (context) => {
 
 test("route: failed approval rolls back and leaves request pending", async (context) => {
   const { db, client } = createRouteMemoryDb();
-  const data = seedRouteData(db);
+  const data = seedRouteData();
   // Facility নেই, শুধু request আছে।
   await db.collection(FACILITY_CHANGE_REQUEST_COLLECTION).insertOne(data.request);
   const base = await startRouteServer(context, {
