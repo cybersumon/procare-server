@@ -45,6 +45,9 @@ export function serializeAdminTransaction(doc: Record<string, unknown>) {
     ...(doc.appointmentId !== undefined ? { appointmentId: String(doc.appointmentId) } : {}),
     ...(doc.patientId !== undefined ? { patientId: String(doc.patientId) } : {}),
     ...(doc.doctorId !== undefined ? { doctorId: String(doc.doctorId) } : {}),
+    ...(doc.facilityId !== undefined && doc.facilityId !== null
+      ? { facilityId: String(doc.facilityId) }
+      : {}),
   };
   for (const field of adminTransactionFields) {
     if (Object.prototype.hasOwnProperty.call(doc, field)) result[field] = doc[field];

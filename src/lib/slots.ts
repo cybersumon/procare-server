@@ -118,6 +118,7 @@ export interface PublicAvailableSlot {
   fee: number;
   mode: SlotMode;
   state: "available";
+  facilityId: string | null;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -195,6 +196,14 @@ export async function listPublicAvailableSlots(
         return [];
       }
 
+      // Slot-এ facilityId থাকলে সেটি, নাহলে schedule-এর facilityId (পুরোনো record-এ null)।
+      const facilityId =
+        typeof slot.facilityId === "string"
+          ? slot.facilityId
+          : typeof schedule.facilityId === "string"
+            ? schedule.facilityId
+            : null;
+
       return [{
         slotId: slot.slotId,
         localDate: scheduleDate,
@@ -205,6 +214,7 @@ export async function listPublicAvailableSlots(
         fee: slot.fee,
         mode: slot.mode,
         state: "available",
+        facilityId,
       }];
     });
   });

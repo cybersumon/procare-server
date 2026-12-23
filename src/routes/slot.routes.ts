@@ -5,6 +5,10 @@ import { ObjectId, type Db } from "mongodb";
 import { getMongoConnection } from "../config/database.js";
 import { DOCTOR_COLLECTION } from "../lib/doctor-verification.js";
 import {
+  ensureMembershipIndexes,
+  findActiveDoctorFacility,
+} from "../lib/facility-memberships.js";
+import {
   createSlotSchema,
   dhakaDateTimeToUtc,
   ensureScheduleIndexes,
@@ -25,6 +29,7 @@ interface EligibleDoctorProfile {
   name: string;
   clinic: string;
   consultationFee: number;
+  facilityId: ObjectId | null;
 }
 
 async function getEligibleDoctorProfile(
@@ -32,20 +37,25 @@ async function getEligibleDoctorProfile(
   userId: string,
 ): Promise<EligibleDoctorProfile | null> {
   if (!ObjectId.isValid(userId)) return null;
+  const userObjectId = new ObjectId(userId);
   const doc = await db.collection(DOCTOR_COLLECTION).findOne(
     {
-      userId: new ObjectId(userId),
+      userId: userObjectId,
       verificationStatus: "approved",
       verifiedBadge: true,
     },
     { projection: { name: 1, clinic: 1, consultationFee: 1 } },
   );
   if (!doc) return null;
+  // Active doctor affiliation থেকে slot-এর facility নির্ধারণ হয়।
+  await ensureMembershipIndexes(db);
+  const facilityId = await findActiveDoctorFacility(db, userObjectId);
   return {
     _id: doc._id,
     name: typeof doc.name === "string" ? doc.name : "",
     clinic: typeof doc.clinic === "string" ? doc.clinic : "",
     consultationFee: typeof doc.consultationFee === "number" ? doc.consultationFee : 500,
+    facilityId,
   };
 }
 
@@ -124,7 +134,8 @@ router.post("/", async (request, response, next) => {
     const schedules = db.collection(SCHEDULE_COLLECTION);
     try {
       await schedules.updateOne(
-        { doctorId: doctor._id, localDate },
+        { dofacilityId: doctor.facilityId,
+            ctorId: doctor._id, localDate },
         {
           $setOnInsert: {
             doctorId: doctor._id,
@@ -155,6 +166,7 @@ router.post("/", async (request, response, next) => {
       mode,
       state: "available" as const,
       holdOwner: null,
+      facilityId: doctor.facilityId,
       expiresAt: null,
       createdAt: now,
       updatedAt: now,
@@ -341,6 +353,7 @@ router.patch("/:slotId", async (request, response, next) => {
               $setOnInsert: {
                 doctorId: doctor._id,
                 doctorName: doctor.name,
+                facilityId: doctor.facilityId,
                 clinic: doctor.clinic,
                 localDate: nextLocalDate,
                 slots: [],

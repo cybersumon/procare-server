@@ -119,6 +119,21 @@ export const facilityListQuerySchema = z.object({
   status: z.enum(["active", "suspended"]).optional(),
 });
 
+/** Public discovery query — শুধু active facility, allowlisted sort। */
+export const publicFacilityQuerySchema = z.object({
+  page: z.coerce.number().int().min(1).default(1),
+  limit: z.coerce.number().int().min(1).max(50).default(12),
+  search: z.string().trim().max(100).optional(),
+  type: z.enum(["clinic", "diagnostic_center"]).optional(),
+  city: z.string().trim().max(80).optional(),
+  department: z.string().trim().max(80).optional(),
+  sort: z.enum(["name_asc", "newest"]).default("name_asc"),
+});
+
+export function getPublicFacilitySort(sort: "name_asc" | "newest"): Record<string, 1 | -1> {
+  return sort === "newest" ? { createdAt: -1, _id: -1 } : { name: 1, _id: 1 };
+}
+
 // ───────────────────────────────────────────────
 // Serializer — public projection
 // ───────────────────────────────────────────────
@@ -145,6 +160,27 @@ export function serializeFacility(doc: FacilityDocument) {
     status: doc.status,
     createdBy: String(doc.createdBy),
     updatedBy: String(doc.updatedBy),
+    createdAt: doc.createdAt,
+    updatedAt: doc.updatedAt,
+  };
+}
+
+/** Public projection — audit fields (createdBy/updatedBy) বাদ দেওয়া হয়। */
+export function serializePublicFacility(doc: FacilityDocument) {
+  return {
+    id: String(doc._id),
+    name: doc.name,
+    slug: doc.slug,
+    type: doc.type,
+    description: doc.description ?? null,
+    address: doc.address,
+    city: doc.city,
+    phone: doc.phone ?? null,
+    email: doc.email ?? null,
+    website: doc.website ?? null,
+    logoUrl: doc.logoUrl ?? null,
+    departmentIds: doc.departmentIds.map(String),
+    status: doc.status,
     createdAt: doc.createdAt,
     updatedAt: doc.updatedAt,
   };
@@ -211,6 +247,10 @@ export function ensureFacilityIndexes(db: Db): Promise<void> {
     db
       .collection(FACILITY_COLLECTION)
       .createIndex({ departmentIds: 1 }),
+    // Public discovery — active + type/city filter ও deterministic sort।
+    db
+      .collection(FACILITY_COLLECTION)
+      .createIndex({ status: 1, type: 1, city: 1, name: 1, _id: 1 }),
   ])
     .then(() => undefined)
     .catch((error: unknown) => {

@@ -54,6 +54,27 @@ import {
   serializeAdminTransaction,
 } from "../lib/payments.js";
 import {
+  changeRequestListQuerySchema,
+  ensureChangeRequestIndexes,
+  FACILITY_CHANGE_REQUEST_COLLECTION,
+  reviewChangeRequestSchema,
+  serializeChangeRequest,
+  applyApprovedChangeRequest,
+  STALE_CHANGE_REQUEST_ERROR,
+  type FacilityChangeRequestDocument,
+} from "../lib/facility-change-requests.js";
+import {
+  checkFacilityEligibility,
+  checkMembershipEligibility,
+  ensureMembershipIndexes,
+  FACILITY_MEMBERSHIP_COLLECTION,
+  membershipListQuerySchema,
+  serializeMembership,
+  transitionMembershipStatus,
+  listActiveDoctorUserIds,
+  type FacilityMembershipDocument,
+} from "../lib/facility-memberships.js";
+import {
   ensureSupportTicketIndexes,
   serializeAdminSupportTicket,
   SUPPORT_TICKET_COLLECTION,
@@ -847,5 +868,609 @@ router.patch("/doctors/:id/badge", async (request, response, next) => {
     response.json({ success: true, verifiedBadge: parsed.data.verifiedBadge });
   } catch (error) { next(error); }
 });
+
+// ─────────────────────────────────────────────────────────────
+// Facility Operator Assignment Endpoints
+// ─────────────────────────────────────────────────────────────
+
+// GET /api/admin/facilities/:facilityId/operators
+// Facility-র operator membership list।
+router.get("/facilities/:facilityId/operators", async (request, response, next) => {
+  try {
+    const facilityIdParam = request.params.facilityId;
+    if (!ObjectId.isValid(facilityIdParam)) {
+      response.status(400).json({ success: false, message: "Invalid facility ID." });
+      return;
+    }
+    const parsed = membershipListQuerySchema.safeParse(request.query);
+    if (!parsed.success) {
+      response.status(400).json({ success: false, message: "Invalid query parameters." });
+      return;
+    }
+
+    const facilityId = new ObjectId(facilityIdParam);
+    const { db } = await getMongoConnection();
+    await Promise.all([ensureFacilityIndexes(db), ensureMembershipIndexes(db)]);
+
+    // Facility অস্তিত্ব যাচাই।
+    const facility = await db.collection(FACILITY_COLLECTION).findOne(
+      { _id: facilityId }, { projection: { status: 1 } },
+    );
+    if (!facility) {
+      response.status(404).json({ success: false, message: "Facility not found." });
+      return;
+    }
+
+    const { page, limit, status } = parsed.data;
+    const filter: Record<string, unknown> = { facilityId, membershipType: "operator" };
+    if (status) filter.status = status;
+
+    const [items, total] = await Promise.all([
+      db.collection<FacilityMembershipDocument>(FACILITY_MEMBERSHIP_COLLECTION)
+        .find(filter)
+        .sort({ createdAt: -1, _id: -1 })
+        .skip((page - 1) * limit)
+        .limit(limit)
+        .toArray(),
+      db.collection<FacilityMembershipDocument>(FACILITY_MEMBERSHIP_COLLECTION)
+        .countDocuments(filter),
+    ]);
+
+    response
+      .set("Cache-Control", "private, no-store")
+      .json({ success: true, data: items.map(serializeMembership), total, page, limit });
+  } catch (error) {
+    next(error);
+  }
+});
+
+// POST /api/admin/facilities/:facilityId/operators
+// Operator assign — eligibility recheck করে active membership তৈরি করে।
+router.post("/facilities/:facilityId/operators", async (request, response, next) => {
+  try {
+    const facilityIdParam = request.params.facilityId;
+    if (!ObjectId.isValid(facilityIdParam)) {
+      response.status(400).json({ success: false, message: "Invalid facility ID." });
+      return;
+    }
+
+    // userId শুধু body থেকে নেওয়া হয় — membership type server-set।
+    const bodyParsed = z.object({
+      userId: z.string().trim().refine((v) => ObjectId.isValid(v), {
+        message: "userId must be a valid ObjectId.",
+      }),
+    }).strict().safeParse(request.body);
+    if (!bodyParsed.success) {
+      response.status(400).json({ success: false, message: "Invalid request body." });
+      return;
+    }
+
+    const adminId = request.authUser?.id;
+    if (!adminId || !ObjectId.isValid(adminId)) {
+      response.status(401).json({ success: false, message: "Authentication required." });
+      return;
+    }
+
+    const facilityId = new ObjectId(facilityIdParam);
+    const userId = new ObjectId(bodyParsed.data.userId);
+    const adminObjectId = new ObjectId(adminId);
+    const { db } = await getMongoConnection();
+    await Promise.all([ensureFacilityIndexes(db), ensureMembershipIndexes(db)]);
+
+    // Facility active কিনা যাচাই।
+    const facilityCheck = await checkFacilityEligibility(db, facilityId);
+    if (!facilityCheck.eligible) {
+      response.status(400).json({ success: false, message: facilityCheck.reason });
+      return;
+    }
+
+    // Operator eligibility DB থেকে recheck।
+    const eligibility = await checkMembershipEligibility(db, userId, "operator");
+    if (!eligibility.eligible) {
+      response.status(400).json({ success: false, message: eligibility.reason });
+      return;
+    }
+
+    const now = new Date();
+    const membership: FacilityMembershipDocument = {
+      _id: new ObjectId(),
+      facilityId,
+      userId,
+      membershipType: "operator",
+      status: "active",
+      approvedAt: now,
+      approvedBy: adminObjectId,
+      createdBy: adminObjectId,
+      updatedBy: adminObjectId,
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    try {
+      await db.collection<FacilityMembershipDocument>(FACILITY_MEMBERSHIP_COLLECTION)
+        .insertOne(membership);
+    } catch (error) {
+      if (isDuplicateKeyError(error)) {
+        response.status(409).json({ success: false, message: "Operator is already assigned to this facility." });
+        return;
+      }
+      throw error;
+    }
+
+    response
+      .status(201)
+      .json({ success: true, data: serializeMembership(membership) });
+  } catch (error) {
+    next(error);
+  }
+});
+
+// GET /api/admin/facilities/:facilityId/operators/:membershipId
+// Single operator membership detail।
+router.get("/facilities/:facilityId/operators/:membershipId", async (request, response, next) => {
+  try {
+    const { facilityId: facilityIdParam, membershipId: membershipIdParam } = request.params;
+    if (!ObjectId.isValid(facilityIdParam) || !ObjectId.isValid(membershipIdParam)) {
+      response.status(400).json({ success: false, message: "Invalid ID." });
+      return;
+    }
+
+    const facilityId = new ObjectId(facilityIdParam);
+    const membershipId = new ObjectId(membershipIdParam);
+    const { db } = await getMongoConnection();
+    await ensureMembershipIndexes(db);
+
+    const membership = await db
+      .collection<FacilityMembershipDocument>(FACILITY_MEMBERSHIP_COLLECTION)
+      .findOne({ _id: membershipId, facilityId, membershipType: "operator" });
+
+    if (!membership) {
+      response.status(404).json({ success: false, message: "Operator membership not found." });
+      return;
+    }
+
+    response
+      .set("Cache-Control", "private, no-store")
+      .json({ success: true, data: serializeMembership(membership) });
+  } catch (error) {
+    next(error);
+  }
+});
+
+// PATCH /api/admin/facilities/:facilityId/operators/:membershipId/revoke
+// Operator membership revoke — atomic conditional transition।
+router.patch(
+  "/facilities/:facilityId/operators/:membershipId/revoke",
+  async (request, response, next) => {
+    try {
+      const { facilityId: facilityIdParam, membershipId: membershipIdParam } = request.params;
+      if (!ObjectId.isValid(facilityIdParam) || !ObjectId.isValid(membershipIdParam)) {
+        response.status(400).json({ success: false, message: "Invalid ID." });
+        return;
+      }
+
+      const adminId = request.authUser?.id;
+      if (!adminId || !ObjectId.isValid(adminId)) {
+        response.status(401).json({ success: false, message: "Authentication required." });
+        return;
+      }
+
+      const facilityId = new ObjectId(facilityIdParam);
+      const membershipId = new ObjectId(membershipIdParam);
+      const adminObjectId = new ObjectId(adminId);
+      const { db } = await getMongoConnection();
+      await ensureMembershipIndexes(db);
+
+      // Membership খুঁজি — facilityId মিলতে হবে (cross-facility protection)।
+      const existing = await db
+        .collection<FacilityMembershipDocument>(FACILITY_MEMBERSHIP_COLLECTION)
+        .findOne(
+          { _id: membershipId, facilityId, membershipType: "operator" },
+          { projection: { status: 1 } },
+        );
+
+      if (!existing) {
+        response.status(404).json({ success: false, message: "Operator membership not found." });
+        return;
+      }
+
+      const currentStatus = existing.status as "pending" | "active" | "rejected" | "revoked";
+      const result = await transitionMembershipStatus(
+        db, membershipId, currentStatus, "revoked", adminObjectId,
+      );
+
+      if (!result.success) {
+        const status = result.reason === "not_found" ? 404 : 409;
+        response.status(status).json({
+          success: false,
+          message: result.reason === "conflict"
+            ? "Membership status changed concurrently."
+            : "Membership not found.",
+        });
+        return;
+      }
+
+      response.json({ success: true, data: serializeMembership(result.membership) });
+    } catch (error) {
+      next(error);
+    }
+  },
+);
+
+// ─────────────────────────────────────────────────────────────
+// Facility Doctor Affiliation Admin Endpoints
+// ─────────────────────────────────────────────────────────────
+
+// GET /api/admin/facilities/:facilityId/doctors
+// Facility-র active doctor affiliation list।
+router.get("/facilities/:facilityId/doctors", async (request, response, next) => {
+  try {
+    const facilityIdParam = request.params.facilityId;
+    if (!ObjectId.isValid(facilityIdParam)) {
+      response.status(400).json({ success: false, message: "Invalid facility ID." });
+      return;
+    }
+    const parsed = membershipListQuerySchema.safeParse(request.query);
+    if (!parsed.success) {
+      response.status(400).json({ success: false, message: "Invalid query parameters." });
+      return;
+    }
+
+    const facilityId = new ObjectId(facilityIdParam);
+    const { db } = await getMongoConnection();
+    await Promise.all([ensureFacilityIndexes(db), ensureMembershipIndexes(db)]);
+
+    const facility = await db.collection(FACILITY_COLLECTION).findOne(
+      { _id: facilityId }, { projection: { status: 1 } },
+    );
+    if (!facility) {
+      response.status(404).json({ success: false, message: "Facility not found." });
+      return;
+    }
+
+    const { page, limit, status } = parsed.data;
+    const filter: Record<string, unknown> = { facilityId, membershipType: "doctor" };
+    if (status) filter.status = status;
+
+    const [items, total] = await Promise.all([
+      db.collection<FacilityMembershipDocument>(FACILITY_MEMBERSHIP_COLLECTION)
+        .find(filter)
+        .sort({ createdAt: -1, _id: -1 })
+        .skip((page - 1) * limit)
+        .limit(limit)
+        .toArray(),
+      db.collection<FacilityMembershipDocument>(FACILITY_MEMBERSHIP_COLLECTION)
+        .countDocuments(filter),
+    ]);
+
+    response
+      .set("Cache-Control", "private, no-store")
+      .json({ success: true, data: items.map(serializeMembership), total, page, limit });
+  } catch (error) {
+    next(error);
+  }
+});
+
+// POST /api/admin/facilities/:facilityId/doctors
+// Doctor affiliation assign — eligibility recheck করে active membership তৈরি করে।
+router.post("/facilities/:facilityId/doctors", async (request, response, next) => {
+  try {
+    const facilityIdParam = request.params.facilityId;
+    if (!ObjectId.isValid(facilityIdParam)) {
+      response.status(400).json({ success: false, message: "Invalid facility ID." });
+      return;
+    }
+
+    const bodyParsed = z.object({
+      userId: z.string().trim().refine((v) => ObjectId.isValid(v), {
+        message: "userId must be a valid ObjectId.",
+      }),
+    }).strict().safeParse(request.body);
+    if (!bodyParsed.success) {
+      response.status(400).json({ success: false, message: "Invalid request body." });
+      return;
+    }
+
+    const adminId = request.authUser?.id;
+    if (!adminId || !ObjectId.isValid(adminId)) {
+      response.status(401).json({ success: false, message: "Authentication required." });
+      return;
+    }
+
+    const facilityId = new ObjectId(facilityIdParam);
+    const userId = new ObjectId(bodyParsed.data.userId);
+    const adminObjectId = new ObjectId(adminId);
+    const { db } = await getMongoConnection();
+    await Promise.all([ensureFacilityIndexes(db), ensureMembershipIndexes(db)]);
+
+    const facilityCheck = await checkFacilityEligibility(db, facilityId);
+    if (!facilityCheck.eligible) {
+      response.status(400).json({ success: false, message: facilityCheck.reason });
+      return;
+    }
+
+    // Doctor eligibility — approved verified profile সহ DB থেকে recheck।
+    const eligibility = await checkMembershipEligibility(db, userId, "doctor");
+    if (!eligibility.eligible) {
+      response.status(400).json({ success: false, message: eligibility.reason });
+      return;
+    }
+
+    const now = new Date();
+    const membership: FacilityMembershipDocument = {
+      _id: new ObjectId(),
+      facilityId,
+      userId,
+      membershipType: "doctor",
+      status: "active",
+      approvedAt: now,
+      approvedBy: adminObjectId,
+      createdBy: adminObjectId,
+      updatedBy: adminObjectId,
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    try {
+      await db.collection<FacilityMembershipDocument>(FACILITY_MEMBERSHIP_COLLECTION)
+        .insertOne(membership);
+    } catch (error) {
+      if (isDuplicateKeyError(error)) {
+        response.status(409).json({ success: false, message: "Doctor is already affiliated with this facility." });
+        return;
+      }
+      throw error;
+    }
+
+    response.status(201).json({ success: true, data: serializeMembership(membership) });
+  } catch (error) {
+    next(error);
+  }
+});
+
+// PATCH /api/admin/facilities/:facilityId/doctors/:membershipId/revoke
+// Doctor affiliation revoke — atomic conditional transition।
+router.patch(
+  "/facilities/:facilityId/doctors/:membershipId/revoke",
+  async (request, response, next) => {
+    try {
+      const { facilityId: facilityIdParam, membershipId: membershipIdParam } = request.params;
+      if (!ObjectId.isValid(facilityIdParam) || !ObjectId.isValid(membershipIdParam)) {
+        response.status(400).json({ success: false, message: "Invalid ID." });
+        return;
+      }
+
+      const adminId = request.authUser?.id;
+      if (!adminId || !ObjectId.isValid(adminId)) {
+        response.status(401).json({ success: false, message: "Authentication required." });
+        return;
+      }
+
+      const facilityId = new ObjectId(facilityIdParam);
+      const membershipId = new ObjectId(membershipIdParam);
+      const adminObjectId = new ObjectId(adminId);
+      const { db } = await getMongoConnection();
+      await ensureMembershipIndexes(db);
+
+      const existing = await db
+        .collection<FacilityMembershipDocument>(FACILITY_MEMBERSHIP_COLLECTION)
+        .findOne(
+          { _id: membershipId, facilityId, membershipType: "doctor" },
+          { projection: { status: 1 } },
+        );
+
+      if (!existing) {
+        response.status(404).json({ success: false, message: "Doctor affiliation not found." });
+        return;
+      }
+
+      const currentStatus = existing.status as "pending" | "active" | "rejected" | "revoked";
+      const result = await transitionMembershipStatus(
+        db, membershipId, currentStatus, "revoked", adminObjectId,
+      );
+
+      if (!result.success) {
+        const status = result.reason === "not_found" ? 404 : 409;
+        response.status(status).json({
+          success: false,
+          message: result.reason === "conflict"
+            ? "Membership status changed concurrently."
+            : "Membership not found.",
+        });
+        return;
+      }
+
+      response.json({ success: true, data: serializeMembership(result.membership) });
+    } catch (error) {
+      next(error);
+    }
+  },
+);
+
+// ─────────────────────────────────────────────────────────────
+// Facility Change Request Admin Endpoints
+// ─────────────────────────────────────────────────────────────
+
+export interface AdminChangeRequestRouteDeps {
+  getMongoConnection: typeof getMongoConnection;
+}
+
+/**
+ * Change-request admin route factory — DB connection inject করা যায়।
+ * Auth/role middleware মূল router-এ আগেই প্রয়োগ হয়, তাই production আচরণ অপরিবর্তিত।
+ */
+export function createAdminChangeRequestRouter(deps: AdminChangeRequestRouteDeps): Router {
+const router = Router();
+const getMongoConnection = deps.getMongoConnection;
+
+// GET /api/admin/facilities/:facilityId/change-requests
+// Facility-র change request list।
+router.get("/facilities/:facilityId/change-requests", async (request, response, next) => {
+  try {
+    const facilityIdParam = request.params.facilityId;
+    if (!ObjectId.isValid(facilityIdParam)) {
+      response.status(400).json({ success: false, message: "Invalid facility ID." });
+      return;
+    }
+
+    const parsed = changeRequestListQuerySchema.safeParse(request.query);
+    if (!parsed.success) {
+      response.status(400).json({ success: false, message: "Invalid query parameters." });
+      return;
+    }
+
+    const facilityId = new ObjectId(facilityIdParam);
+    const { db } = await getMongoConnection();
+    await Promise.all([ensureFacilityIndexes(db), ensureChangeRequestIndexes(db)]);
+
+    // Facility অস্তিত্ব যাচাই — nonexistent facility-তে 404।
+    const facility = await db.collection(FACILITY_COLLECTION).findOne(
+      { _id: facilityId }, { projection: { status: 1 } },
+    );
+    if (!facility) {
+      response.status(404).json({ success: false, message: "Facility not found." });
+      return;
+    }
+
+    const { page, limit, status } = parsed.data;
+    const filter: Record<string, unknown> = { facilityId };
+    if (status) filter.status = status;
+
+    const [items, total] = await Promise.all([
+      db.collection<FacilityChangeRequestDocument>(FACILITY_CHANGE_REQUEST_COLLECTION)
+        .find(filter)
+        .sort({ createdAt: -1, _id: -1 })
+        .skip((page - 1) * limit)
+        .limit(limit)
+        .toArray(),
+      db.collection<FacilityChangeRequestDocument>(FACILITY_CHANGE_REQUEST_COLLECTION)
+        .countDocuments(filter),
+    ]);
+
+    response
+      .set("Cache-Control", "private, no-store")
+      .json({ success: true, data: items.map(serializeChangeRequest), total, page, limit });
+  } catch (error) {
+    next(error);
+  }
+});
+
+// PATCH /api/admin/facilities/:facilityId/change-requests/:requestId/review
+// Change request approve বা reject — approve হলে facility-ও একই transaction-এ update।
+router.patch(
+  "/facilities/:facilityId/change-requests/:requestId/review",
+  async (request, response, next) => {
+    try {
+      const { facilityId: facilityIdParam, requestId: requestIdParam } = request.params;
+      if (!ObjectId.isValid(facilityIdParam) || !ObjectId.isValid(requestIdParam)) {
+        response.status(400).json({ success: false, message: "Invalid ID." });
+        return;
+      }
+
+      const parsed = reviewChangeRequestSchema.safeParse(request.body);
+      if (!parsed.success) {
+        response.status(400).json({ success: false, message: "Invalid review payload." });
+        return;
+      }
+
+      const adminId = request.authUser?.id;
+      if (!adminId || !ObjectId.isValid(adminId)) {
+        response.status(401).json({ success: false, message: "Authentication required." });
+        return;
+      }
+
+      const facilityId = new ObjectId(facilityIdParam);
+      const requestId = new ObjectId(requestIdParam);
+      const adminObjectId = new ObjectId(adminId);
+      const { client, db } = await getMongoConnection();
+      await ensureChangeRequestIndexes(db);
+
+      if (parsed.data.action === "approve") {
+        // Approve — facility update ও request status change একই transaction-এ।
+        const session = client.startSession();
+        try {
+          let approveResult: Awaited<ReturnType<typeof applyApprovedChangeRequest>> | undefined;
+          await session.withTransaction(async () => {
+            approveResult = await applyApprovedChangeRequest(
+              db, facilityId, requestId, adminObjectId, session,
+            );
+          });
+
+          if (!approveResult?.success) {
+            const reason = approveResult?.reason;
+            if (reason === "not_found") {
+              response.status(404).json({ success: false, message: "Change request not found." });
+            } else if (reason === "conflict") {
+              response.status(409).json({ success: false, message: "Change request already reviewed." });
+            } else {
+              response.status(409).json({ success: false, message: "Could not apply changes." });
+            }
+            return;
+          }
+
+          // Reject-এর মতোই approve response-এও data দিই।
+          response.json({ success: true, data: serializeChangeRequest(approveResult.request) });
+        } catch (error) {
+          // applyApprovedChangeRequest facility missing হলে throw করে।
+          if (error instanceof Error && error.message === "facility_missing") {
+            response.status(404).json({ success: false, message: "Facility not found during approval." });
+            return;
+          }
+          // Stale originalValues — transaction rollback হয়েছে, request pending আছে।
+          if (error instanceof Error && error.message === STALE_CHANGE_REQUEST_ERROR) {
+            response.status(409).json({
+              success: false,
+              message: "Facility data changed since this request was submitted.",
+            });
+            return;
+          }
+          throw error;
+        } finally {
+          await session.endSession();
+        }
+      } else {
+        // Reject — শুধু request status update।
+        const now = new Date();
+        const updated = await db
+          .collection<FacilityChangeRequestDocument>(FACILITY_CHANGE_REQUEST_COLLECTION)
+          .findOneAndUpdate(
+            { _id: requestId, facilityId, status: "pending" },
+            {
+              $set: {
+                status: "rejected",
+                reviewedBy: adminObjectId,
+                reviewedAt: now,
+                rejectionReason: parsed.data.rejectionReason ?? undefined,
+                updatedAt: now,
+              },
+            },
+            { returnDocument: "after" },
+          );
+
+        if (!updated) {
+          const existing = await db
+            .collection<FacilityChangeRequestDocument>(FACILITY_CHANGE_REQUEST_COLLECTION)
+            .findOne({ _id: requestId, facilityId }, { projection: { status: 1 } });
+          const statusCode = existing ? 409 : 404;
+          response.status(statusCode).json({
+            success: false,
+            message: existing ? "Change request already reviewed." : "Change request not found.",
+          });
+          return;
+        }
+
+        response.json({ success: true, data: serializeChangeRequest(updated) });
+      }
+    } catch (error) {
+      next(error);
+    }
+  },
+);
+
+return router;
+}
+
+// Production-এ আগের মতোই auth ও admin role যাচাই হয়ে factory router-এ পৌঁছায়।
+router.use(createAdminChangeRequestRouter({ getMongoConnection }));
 
 export default router;

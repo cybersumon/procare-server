@@ -418,6 +418,20 @@ router.post("/", requireRole("user", "doctor", "operator"), async (request, resp
           throw new Error("Abort booking transaction");
         }
 
+        // Client facilityId দিলে slot-এর facilityId-এর সাথে মিলতে হবে — ভুল facility-তে booking বন্ধ।
+        if (parsed.data.facilityId) {
+          const slotFacilityId =
+            matchedSlot.facilityId instanceof ObjectId
+              ? matchedSlot.facilityId
+              : heldSchedule.facilityId instanceof ObjectId
+                ? heldSchedule.facilityId
+                : null;
+          if (!slotFacilityId || slotFacilityId.toHexString() !== parsed.data.facilityId) {
+            conflictMessage = "Slot does not belong to the selected facility.";
+            throw new Error("Abort booking transaction");
+          }
+        }
+
         // মেয়াদোত্তীর্ণ hold পুনরায় দখল করার আগে পুরোনো pending appointment বন্ধ করি।
         await appointments.updateMany(
           { doctorId, slotId, status: "pending" },
@@ -440,6 +454,13 @@ router.post("/", requireRole("user", "doctor", "operator"), async (request, resp
               : 500;
 
         const newAppointmentId = new ObjectId();
+        // Slot বা schedule-এর facilityId appointment-এ snapshot করি — facility analytics ও linkage-এর জন্য।
+        const facilityId =
+          matchedSlot.facilityId instanceof ObjectId
+            ? matchedSlot.facilityId
+            : heldSchedule.facilityId instanceof ObjectId
+              ? heldSchedule.facilityId
+              : null;
         const docToInsert = {
           _id: newAppointmentId,
           bookingReference: generateBookingReference(),
@@ -447,6 +468,7 @@ router.post("/", requireRole("user", "doctor", "operator"), async (request, resp
           doctorId,
           doctorUserId: eligibleDoctor.userId,
           slotId,
+          facilityId,
           localDate: String(heldSchedule.localDate),
           start: String(matchedSlot.start),
           end: String(matchedSlot.end),

@@ -28,6 +28,15 @@ import {
   ensureSupportTicketIndexes,
   SUPPORT_TICKET_COLLECTION,
 } from "./support-tickets.js";
+import {
+  ensureFacilityIndexes,
+  FACILITY_COLLECTION,
+  generateSlug,
+} from "./facilities.js";
+import {
+  ensureMembershipIndexes,
+  FACILITY_MEMBERSHIP_COLLECTION,
+} from "./facility-memberships.js";
 
 export const DEMO_SEED_CONFIRMATION = "I_CONFIRM_PROCARE_DEMO_DATABASE";
 
@@ -109,6 +118,8 @@ export interface DemoSeedSummary {
   entities: {
     users: DemoSeedStats;
     departments: DemoSeedStats;
+    facilities: DemoSeedStats;
+    doctorAffiliations: DemoSeedStats;
     doctorProfiles: DemoSeedStats;
     availabilitySlots: DemoSeedStats;
     appointments: DemoSeedStats;
@@ -471,6 +482,7 @@ function createDemoSchedule(
     doctorId: doctor._id,
     doctorName: String(doctor.name),
     clinic: String(doctor.clinic),
+    facilityId: doctor.facilityId ?? null,
     localDate,
     slots: [
       {
@@ -484,6 +496,7 @@ function createDemoSchedule(
         state: "available",
         holdOwner: null,
         expiresAt: null,
+        facilityId: doctor.facilityId ?? null,
         createdAt: now,
         updatedAt: now,
       },
@@ -517,7 +530,8 @@ function createDemoCancelledAppointment(
     startAt: slot.startAt,
     endAt: slot.endAt,
     doctorName: String(doctor.name),
-    clinic: String(doctor.clinic),
+    cacilityId: doctor.facilityId ?? null,
+    flinic: String(doctor.clinic),
     fee: Number(slot.fee),
     mode: slot.mode,
     reason: "Synthetic demo appointment; no patient concern recorded.",
@@ -578,6 +592,8 @@ export async function seedDemoDatabase(input: {
         DEMO_SEED_TARGETS.doctors,
       ),
       departments: createStats(DEMO_SEED_TARGETS.departments),
+      facilities: createStats(DEMO_SEED_TARGETS.clinics),
+      doctorAffiliations: createStats(DEMO_SEED_TARGETS.doctors),
       doctorProfiles: createStats(DEMO_SEED_TARGETS.doctors),
       availabilitySlots: createStats(DEMO_SEED_TARGETS.availabilitySlots),
       appointments: createStats(DEMO_SEED_TARGETS.appointments),
@@ -609,6 +625,8 @@ export async function seedDemoDatabase(input: {
       ensureDepartmentIndexes(input.db),
       ensureDoctorIndexes(input.db),
       ensureScheduleIndexes(input.db),
+      ensureFacilityIndexes(input.db),
+      ensureMembershipIndexes(input.db),
       ensureAppointmentIndexes(input.db),
       ensureSupportTicketIndexes(input.db),
     ]);
@@ -632,6 +650,34 @@ export async function seedDemoDatabase(input: {
   const adminId = userIds.get("s17:user:admin:01");
   if (!adminId) throw new Error("Demo administrator identity is unavailable.");
 
+  // Demo facility (clinic) — doctor affiliation ও public discovery-র জন্য।
+  const facilityCollection = input.db.collection(FACILITY_COLLECTION);
+  const facilities: Document[] = [];
+  for (let index = 0; index < DEMO_SEED_TARGETS.clinics; index += 1) {
+    const number = String(index + 1).padStart(2, "0");
+    const key = `s17:facility:${number}`;
+    const name = DEMO_CLINICS[index] ?? DEMO_CLINICS[0];
+    const facilityId = createDeterministicObjectId(key);
+    const expected: DemoDocument = {
+      _id: facilityId,
+      demoSeedKey: key,
+      name,
+      slug: generateSlug(name) || facilityId.toHexString(),
+      type: "clinic",
+      address: `Demo-only address ${number}, Dhaka`,
+      city: "Dhaka",
+      departmentIds: departments.map((d) => d._id),
+      status: "active",
+      createdBy: adminId,
+      updatedBy: adminId,
+      createdAt: now,
+      updatedAt: now,
+    };
+    const inserted = await insertDemoDocument(facilityCollection, expected, input.mode);
+    addResult(summary.entities.facilities, inserted.result);
+    facilities.push(inserted.document);
+  }
+
   const doctorUsers = users.filter((user) => user.role === "doctor");
   const doctorCollection = input.db.collection(DOCTOR_COLLECTION);
   const doctorProfiles: Document[] = [];
@@ -652,7 +698,39 @@ export async function seedDemoDatabase(input: {
     }
     const profile = await insertDemoDocument(doctorCollection, expected, input.mode);
     addResult(summary.entities.doctorProfiles, profile.result);
+    // Doctor profile-এ facilityId রাখি — schedule ও appointment linkage-র জন্য।
+    const facility = facilities[index % Math.max(facilities.length, 1)];
+    if (facility) {
+      profile.document.facilityId = facility._id;
+    }
     doctorProfiles.push(profile.document);
+
+    // Doctor-কে একটি demo facility-তে active affiliation দিই।
+    if (facility) {
+      const affiliationKey = `s17:doctor-affiliation:${String(index + 1).padStart(2, "0")}`;
+      const affiliation: DemoDocument = {
+        _id: createDeterministicObjectId(affiliationKey),
+        demoSeedKey: affiliationKey,
+        facilityId: facility._id,
+        userId,
+        membershipType: "doctor",
+        status: "active",
+        approvedAt: now,
+        approvedBy: adminId,
+        createdBy: adminId,
+        updatedBy: adminId,
+        createdAt: now,
+        updatedAt: now,
+      };
+      const affiliationResult = await insertDemoDocument(
+        input.db.collection(FACILITY_MEMBERSHIP_COLLECTION),
+        affiliation,
+        input.mode,
+      );
+      addResult(summary.entities.doctorAffiliations, affiliationResult.result);
+    } else {
+      summary.entities.doctorAffiliations.unavailable += 1;
+    }
   }
 
   const schedules: Document[] = [];

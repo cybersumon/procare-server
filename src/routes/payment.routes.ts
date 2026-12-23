@@ -545,6 +545,8 @@ router.post(
             bookingReference: String(appointment.bookingReference),
             patientId,
             doctorId: appointment.doctorId,
+            // Appointment-এর facilityId payment-এ রাখি — facility revenue linkage।
+            facilityId: appointment.facilityId instanceof ObjectId ? appointment.facilityId : null,
             slotId: String(appointment.slotId),
             tranId,
             valId: null,

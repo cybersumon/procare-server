@@ -401,6 +401,45 @@ export async function transitionMembershipStatus(
 }
 
 // ───────────────────────────────────────────────
+// Doctor affiliation helpers
+// ───────────────────────────────────────────────
+
+/**
+ * Doctor-এর active facility affiliation খোঁজে।
+ * Active membership + active facility উভয়ই লাগবে; না থাকলে null।
+ * Slot-এর facility নির্ধারণে ব্যবহার হয়।
+ */
+export async function findActiveDoctorFacility(
+  db: Db,
+  userId: ObjectId,
+): Promise<ObjectId | null> {
+  const memberships = await db
+    .collection<FacilityMembershipDocument>(FACILITY_MEMBERSHIP_COLLECTION)
+    .find({ userId, membershipType: "doctor", status: "active" })
+    .sort({ createdAt: 1, _id: 1 })
+    .toArray();
+  if (memberships.length === 0) return null;
+
+  const facilityIds = memberships.map((m) => m.facilityId);
+  const facility = await db
+    .collection(FACILITY_COLLECTION)
+    .findOne({ _id: { $in: facilityIds }, status: "active" }, { projection: { _id: 1 } });
+  return facility ? (facility._id as ObjectId) : null;
+}
+
+/** Facility-তে active doctor membership-এর userId গুলো। */
+export async function listActiveDoctorUserIds(
+  db: Db,
+  facilityId: ObjectId,
+): Promise<ObjectId[]> {
+  const memberships = await db
+    .collection<FacilityMembershipDocument>(FACILITY_MEMBERSHIP_COLLECTION)
+    .find({ facilityId, membershipType: "doctor", status: "active" })
+    .toArray();
+  return memberships.map((m) => m.userId);
+}
+
+// ───────────────────────────────────────────────
 // Facility-scoped access check
 // ───────────────────────────────────────────────
 

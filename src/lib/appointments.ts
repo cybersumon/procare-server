@@ -20,6 +20,8 @@ export const createAppointmentSchema = z
     doctorId: z.string().trim().refine(ObjectId.isValid, "Invalid doctorId."),
     slotId: z.string().trim().min(1).max(120),
     reason: z.string().trim().min(3).max(500),
+    // Optional facility context — দিলে slot-এর facilityId-এর সাথে মিলতে হবে।
+    facilityId: z.string().trim().refine(ObjectId.isValid, "Invalid facilityId.").optional(),
   })
   .strict();
 
@@ -61,6 +63,7 @@ const adminAppointmentFields = [
   "endAt",
   "doctorName",
   "clinic",
+  "facilityId",
   "fee",
   "mode",
   "status",
@@ -76,8 +79,8 @@ export function serializeAdminAppointment(doc: Record<string, unknown>) {
   for (const field of adminAppointmentFields) {
     if (Object.prototype.hasOwnProperty.call(doc, field)) result[field] = doc[field];
   }
-  for (const field of ["patientId", "doctorId", "doctorUserId"] as const) {
-    if (doc[field] !== undefined) result[field] = String(doc[field]);
+  for (const field of ["patientId", "doctorId", "doctorUserId", "facilityId"] as const) {
+    if (doc[field] !== undefined && doc[field] !== null) result[field] = String(doc[field]);
   }
   return result;
 }

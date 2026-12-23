@@ -197,6 +197,76 @@ export function buildAdminTopSpecialtiesPipeline(now: Date): Document[] {
   ];
 }
 
+// Facility dashboard — নির্দিষ্ট facility-র appointment ও verified revenue।
+export function buildFacilityAppointmentCountPipeline(facilityId: ObjectId): Document[] {
+  return [
+    { $match: { facilityId } },
+    { $count: "total" },
+  ];
+}
+
+export function buildFacilityMonthlyPipeline(facilityId: ObjectId): Document[] {
+  return [
+    { $match: { facilityId, startAt: { $type: "date" } } },
+    {
+      $group: {
+        _id: {
+          $dateToString: {
+            format: "%Y-%m",
+            date: "$startAt",
+            timezone: "Asia/Dhaka",
+          },
+        },
+        total: { $sum: 1 },
+        pending: { $sum: { $cond: [{ $eq: ["$status", "pending"] }, 1, 0] } },
+        confirmed: { $sum: { $cond: [{ $eq: ["$status", "confirmed"] }, 1, 0] } },
+        inProgress: { $sum: { $cond: [{ $eq: ["$status", "in_progress"] }, 1, 0] } },
+        completed: { $sum: { $cond: [{ $eq: ["$status", "completed"] }, 1, 0] } },
+        cancelled: { $sum: { $cond: [{ $eq: ["$status", "cancelled"] }, 1, 0] } },
+      },
+    },
+    { $sort: { _id: 1 } },
+    {
+      $project: {
+        _id: 0,
+        month: "$_id",
+        total: 1,
+        pending: 1,
+        confirmed: 1,
+        inProgress: 1,
+        completed: 1,
+        cancelled: 1,
+      },
+    },
+  ];
+}
+
+export function buildFacilityRevenuePipeline(facilityId: ObjectId): Document[] {
+  return [
+    {
+      $match: {
+        facilityId,
+        paymentStatus: "paid",
+        currency: PAYMENT_CURRENCY,
+        reconciliationRequired: { $ne: true },
+        validatedAt: { $type: "date" },
+        valId: { $type: "string", $ne: "" },
+        amount: { $type: "number", $gt: 0 },
+      },
+    },
+    { $sort: { validatedAt: 1, _id: 1 } },
+    { $group: { _id: "$appointmentId", amount: { $first: "$amount" } } },
+    {
+      $group: {
+        _id: null,
+        revenue: { $sum: "$amount" },
+        paidAppointmentCount: { $sum: 1 },
+      },
+    },
+    { $project: { _id: 0, revenue: 1, paidAppointmentCount: 1 } },
+  ];
+}
+
 export function normalizeAggregateCount(rows: readonly Document[]): number {
   const total = rows[0]?.total;
   return typeof total === "number" && Number.isFinite(total) ? total : 0;
