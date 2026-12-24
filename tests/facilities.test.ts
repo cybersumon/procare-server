@@ -17,6 +17,7 @@ import {
   facilityStatusSchema,
   generateSlug,
   serializeFacility,
+  serializePublicFacility,
   updateFacilitySchema,
   validateDepartmentIds,
   type FacilityDocument,
@@ -160,13 +161,46 @@ test("facility schema validates a valid diagnostic center with optional fields",
   assert.equal(result.data.type, "diagnostic_center");
 });
 
-test("facility schema rejects an invalid facility type", () => {
+test("facility schema accepts hospital type and rejects unknown types", () => {
+  const hospital = createFacilitySchema.safeParse({
+    name: "ProCare Central Hospital",
+    type: "hospital",
+    address: "123 Test Road, Dhaka",
+    city: "Dhaka",
+  });
+  assert.ok(hospital.success);
+  assert.equal(hospital.data.type, "hospital");
+
   assert.equal(
     createFacilitySchema.safeParse({
       name: "Bad Facility",
-      type: "hospital",
+      type: "pharmacy",
       address: "123 Test Road, Dhaka",
       city: "Dhaka",
+    }).success,
+    false,
+  );
+});
+
+test("facility schema accepts optional imageUrl and rejects invalid URLs", () => {
+  const valid = createFacilitySchema.safeParse({
+    name: "Image Facility",
+    type: "clinic",
+    address: "123 Test Road, Dhaka",
+    city: "Dhaka",
+    imageUrl: "https://i.ibb.co/example/facility.jpg",
+    logoUrl: "https://i.ibb.co/example/logo.png",
+  });
+  assert.ok(valid.success);
+  assert.equal(valid.data.imageUrl, "https://i.ibb.co/example/facility.jpg");
+
+  assert.equal(
+    createFacilitySchema.safeParse({
+      name: "Bad Image Facility",
+      type: "clinic",
+      address: "123 Test Road, Dhaka",
+      city: "Dhaka",
+      imageUrl: "not-a-url",
     }).success,
     false,
   );
@@ -235,7 +269,8 @@ test("facilityListQuerySchema applies correct defaults and validates all filters
   assert.equal(defaults.limit, 20);
   assert.ok(facilityListQuerySchema.safeParse({ type: "clinic" }).success);
   assert.ok(facilityListQuerySchema.safeParse({ type: "diagnostic_center" }).success);
-  assert.equal(facilityListQuerySchema.safeParse({ type: "hospital" }).success, false);
+  assert.ok(facilityListQuerySchema.safeParse({ type: "hospital" }).success);
+  assert.equal(facilityListQuerySchema.safeParse({ type: "pharmacy" }).success, false);
   assert.ok(facilityListQuerySchema.safeParse({ status: "active" }).success);
   assert.equal(facilityListQuerySchema.safeParse({ status: "deleted" }).success, false);
   assert.equal(facilityListQuerySchema.safeParse({ limit: "51" }).success, false);
@@ -325,6 +360,37 @@ test("serializeFacility converts ObjectIds to strings and handles optional nulls
   assert.equal(s.email, null);
   assert.equal(s.website, null);
   assert.equal(s.logoUrl, null);
+  assert.equal(s.imageUrl, null);
+});
+
+test("serializeFacility and serializePublicFacility return imageUrl and logoUrl when present", () => {
+  const adminId = new ObjectId();
+  const doc: FacilityDocument = {
+    _id: new ObjectId(),
+    name: "Media Hospital",
+    slug: "media-hospital",
+    type: "hospital",
+    address: "1 Media Road",
+    city: "Dhaka",
+    logoUrl: "https://i.ibb.co/example/logo.png",
+    imageUrl: "https://i.ibb.co/example/exterior.jpg",
+    departmentIds: [],
+    status: "active",
+    createdBy: adminId,
+    updatedBy: adminId,
+    createdAt: new Date(),
+    updatedAt: new Date(),
+  };
+  const adminView = serializeFacility(doc);
+  assert.equal(adminView.type, "hospital");
+  assert.equal(adminView.logoUrl, "https://i.ibb.co/example/logo.png");
+  assert.equal(adminView.imageUrl, "https://i.ibb.co/example/exterior.jpg");
+
+  const publicView = serializePublicFacility(doc);
+  assert.equal(publicView.type, "hospital");
+  assert.equal(publicView.logoUrl, "https://i.ibb.co/example/logo.png");
+  assert.equal(publicView.imageUrl, "https://i.ibb.co/example/exterior.jpg");
+  assert.equal("createdBy" in publicView, false);
 });
 
 test("serializeFacility exposes audit fields for admin use", () => {

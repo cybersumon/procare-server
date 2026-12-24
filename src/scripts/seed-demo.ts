@@ -1,8 +1,9 @@
 import { betterAuth } from "better-auth";
 import { mongodbAdapter } from "better-auth/adapters/mongodb";
 import { hashPassword } from "better-auth/crypto";
-import { MongoClient } from "mongodb";
+import type { MongoClient } from "mongodb";
 
+import { createMongoClient } from "../config/database.js";
 import { getDemoSeedConfig } from "../config/env.js";
 import {
   assertDemoSeedWriteConfirmed,
@@ -11,18 +12,84 @@ import {
   type DemoAuthAdapter,
 } from "../lib/demo-seeder.js";
 
-async function main(): Promise<void> {
-  const mode = parseDemoSeedMode(process.argv.slice(2));
-  const config = getDemoSeedConfig();
-  assertDemoSeedWriteConfirmed(mode, config.confirmation);
+type SeedStage =
+  | "environment"
+  | "client setup"
+  | "connection"
+  | "database access"
+  | "seeder execution"
+  | "cleanup";
 
-  const client = new MongoClient(config.mongodbUri, {
-    serverSelectionTimeoutMS: 10_000,
-  });
+const safeErrorNames = new Set([
+  "Error",
+  "TypeError",
+  "MongoParseError",
+  "MongoNetworkError",
+  "MongoNetworkTimeoutError",
+  "MongoServerError",
+  "MongoServerSelectionError",
+  "MongoOperationTimeoutError",
+]);
+
+const safeCodes = new Set([
+  "ENOTFOUND",
+  "EAI_AGAIN",
+  "ETIMEDOUT",
+  "ECONNREFUSED",
+  "ECONNRESET",
+  "EACCES",
+  "AuthenticationFailed",
+]);
+
+/** Safe diagnostic — শুধু allowlisted error class ও code; raw message/stack কখনো নয়। */
+function findSafeCode(value: unknown, seen = new Set<object>(), depth = 0): string | undefined {
+  if (typeof value !== "object" || value === null || seen.has(value) || depth > 5) {
+    return undefined;
+  }
+  seen.add(value);
+  const details = value as Record<string, unknown>;
+  if (details.code === 18) return "18";
+  if (typeof details.code === "string" && safeCodes.has(details.code)) return details.code;
+  if (details.codeName === "AuthenticationFailed") return "AuthenticationFailed";
+  for (const nested of [details.cause, details.reason, details.error]) {
+    const code = findSafeCode(nested, seen, depth + 1);
+    if (code) return code;
+  }
+  if (details.servers instanceof Map) {
+    for (const server of details.servers.values()) {
+      const code = findSafeCode(server, seen, depth + 1);
+      if (code) return code;
+    }
+  }
+  return undefined;
+}
+
+function describeFailure(stage: SeedStage, error: unknown): string {
+  const code = findSafeCode(error) ?? "unavailable";
+  const errorName =
+    error instanceof Error && safeErrorNames.has(error.name) ? error.name : "OtherError";
+  return `Demo seeder failed. Stage: ${stage}; error class: ${errorName}; safe code: ${code}.`;
+}
+
+async function main(): Promise<void> {
+  let stage: SeedStage = "environment";
+  let client: MongoClient | undefined;
 
   try {
+    const mode = parseDemoSeedMode(process.argv.slice(2));
+    const config = getDemoSeedConfig();
+    assertDemoSeedWriteConfirmed(mode, config.confirmation);
+
+    stage = "client setup";
+    client = createMongoClient(config.mongodbUri);
+
+    stage = "connection";
     await client.connect();
+
+    stage = "database access";
     const db = client.db(config.databaseName);
+    await db.command({ ping: 1 });
+
     let authAdapter: DemoAuthAdapter | undefined;
 
     if (mode === "apply") {
@@ -52,6 +119,7 @@ async function main(): Promise<void> {
       };
     }
 
+    stage = "seeder execution";
     const summary = await seedDemoDatabase({
       db,
       auth: authAdapter,
@@ -65,13 +133,19 @@ async function main(): Promise<void> {
       },
     });
     process.stdout.write(`${JSON.stringify(summary, null, 2)}\n`);
+  } catch (error) {
+    console.error(describeFailure(stage, error));
+    process.exitCode = 1;
   } finally {
-    await client.close();
+    if (client) {
+      try {
+        await client.close();
+      } catch (error) {
+        console.error(describeFailure("cleanup", error));
+        process.exitCode = 1;
+      }
+    }
   }
 }
 
-main().catch((error: unknown) => {
-  const errorType = error instanceof Error ? error.name : "UnknownError";
-  console.error(`Demo seeder failed (${errorType}); sensitive details were not logged.`);
-  process.exitCode = 1;
-});
+await main();

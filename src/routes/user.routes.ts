@@ -1,25 +1,18 @@
-import express, { Router, type ErrorRequestHandler, type RequestHandler } from "express";
-import { ObjectId } from "mongodb";
+import express, { Router, type RequestHandler } from "express";
+import { ObjectId, type Db } from "mongodb";
 
 import { getMongoConnection } from "../config/database.js";
-import { getImgBBApiKey } from "../config/env.js";
 import {
-  AvatarProviderUnavailableError,
-  InvalidAvatarError,
+  avatarUploadRateLimit,
+  imageBodyErrorHandler,
   MAX_AVATAR_BYTES,
-  parseAvatarMimeType,
-  uploadAvatarToImgBB,
-  validateAvatarImage,
 } from "../lib/avatar.js";
+import { DOCTOR_COLLECTION } from "../lib/doctor-verification.js";
+import { uploadRequestImage } from "../lib/image-upload.js";
 import {
   normalizePatientMedicalProfile,
   patientMedicalProfilePatchSchema,
 } from "../lib/patient-medical-profile.js";
-import {
-  createAccountRateLimitPolicy,
-  createRateLimitMiddleware,
-  getConfiguredRateLimitConfig,
-} from "../lib/rate-limits.js";
 import { serializeUserProfile, userProfilePatchSchema } from "../lib/user-profile.js";
 import { requireAuth } from "../middleware/auth.middleware.js";
 import { requireRole } from "../middleware/role.middleware.js";
@@ -33,14 +26,6 @@ const privateNoStore: RequestHandler = (_request, response, next) => {
   });
   next();
 };
-
-const avatarRateLimit = createRateLimitMiddleware((request) =>
-  createAccountRateLimitPolicy(
-    request.authUser?.id,
-    "avatar-upload",
-    getConfiguredRateLimitConfig().avatarUpload,
-  ),
-);
 
 router.get(
   "/me/profile",
@@ -123,93 +108,81 @@ router.patch(
   },
 );
 
-const avatarBodyErrorHandler: ErrorRequestHandler = (error, _request, response, next) => {
-  if (
-    typeof error === "object" &&
-    error !== null &&
-    "type" in error &&
-    error.type === "entity.too.large"
-  ) {
-    response.status(413).json({ success: false, message: "Avatar image exceeds the 2 MiB limit." });
-    return;
-  }
-  next(error);
-};
+/**
+ * Doctor account-এর avatar আপলোড সফল হলে doctor_profiles.avatarUrl-ও একই image-এ sync করে।
+ * doctor_profiles.userId → user._id relationship ব্যবহার করে; non-doctor account-এ কিছুই করে না।
+ */
+export async function syncDoctorAvatar(
+  db: Db,
+  userId: ObjectId,
+  role: unknown,
+  avatarUrl: string,
+): Promise<void> {
+  if (role !== "doctor") return;
+  await db.collection(DOCTOR_COLLECTION).updateOne(
+    { userId },
+    { $set: { avatarUrl, updatedAt: new Date() } },
+  );
+}
 
 const uploadAvatarHandler: RequestHandler = async (request, response, next) => {
-    try {
-      const contentType = request.get("Content-Type")?.split(";")[0]?.trim().toLowerCase() ?? "";
-      const mimeType = parseAvatarMimeType(contentType);
-      if (!mimeType) {
-        response.status(415).json({ success: false, message: "Only JPEG, PNG, and WebP avatars are accepted." });
-        return;
-      }
-
-      try {
-        validateAvatarImage(request.body, mimeType);
-      } catch (error) {
-        if (error instanceof InvalidAvatarError) {
-          response.status(400).json({ success: false, message: error.message });
-          return;
-        }
-        throw error;
-      }
-
-      const apiKey = getImgBBApiKey();
-      if (!apiKey) {
-        response.status(503).json({ success: false, message: "Avatar upload is temporarily unavailable." });
-        return;
-      }
-
-      const userId = request.authUser?.id;
-      if (!userId || !ObjectId.isValid(userId)) {
-        response.status(401).json({ success: false, message: "Authentication required." });
-        return;
-      }
-
-      const { db } = await getMongoConnection();
-      const users = db.collection("user");
-      const userExists = await users.findOne(
-        { _id: new ObjectId(userId) },
-        { projection: { _id: 1 } },
-      );
-      if (!userExists) {
-        response.status(404).json({ success: false, message: "User account not found." });
-        return;
-      }
-
-      const avatarUrl = await uploadAvatarToImgBB(request.body, mimeType, apiKey);
-      const updatedUser = await users.findOneAndUpdate(
-        { _id: new ObjectId(userId) },
-        { $set: { image: avatarUrl, updatedAt: new Date() } },
-        {
-          projection: { name: 1, email: 1, image: 1, bio: 1, phone: 1 },
-          returnDocument: "after",
-        },
-      );
-      if (!updatedUser) {
-        response.status(404).json({ success: false, message: "User account not found." });
-        return;
-      }
-
-      response.json({ success: true, data: serializeUserProfile(updatedUser) });
-    } catch (error) {
-      if (error instanceof AvatarProviderUnavailableError) {
-        response.status(503).json({ success: false, message: "Avatar upload failed. Please retry." });
-        return;
-      }
-      next(error);
+  try {
+    const userId = request.authUser?.id;
+    if (!userId || !ObjectId.isValid(userId)) {
+      response.status(401).json({ success: false, message: "Authentication required." });
+      return;
     }
+
+    const { db } = await getMongoConnection();
+    const users = db.collection("user");
+    const userExists = await users.findOne(
+      { _id: new ObjectId(userId) },
+      { projection: { _id: 1 } },
+    );
+    if (!userExists) {
+      response.status(404).json({ success: false, message: "User account not found." });
+      return;
+    }
+
+    // আপলোড ব্যর্থ হলে DB-তে আগের image অপরিবর্তিত থাকে।
+    const uploaded = await uploadRequestImage(request);
+    if (!uploaded.ok) {
+      response.status(uploaded.status).json({ success: false, message: uploaded.message });
+      return;
+    }
+
+    const updatedUser = await users.findOneAndUpdate(
+      { _id: new ObjectId(userId) },
+      { $set: { image: uploaded.url, updatedAt: new Date() } },
+      {
+        // role projection-এ রাখি, যাতে doctor avatar sync সঠিকভাবে কাজ করে।
+        projection: { name: 1, email: 1, image: 1, bio: 1, phone: 1, role: 1 },
+        returnDocument: "after",
+      },
+    );
+    if (!updatedUser) {
+      response.status(404).json({ success: false, message: "User account not found." });
+      return;
+    }
+
+    // Doctor account হলে doctor profile-এর avatarUrl-ও একই image-এ sync করি,
+    // যাতে directory/homepage/profile সব জায়গায় একই ছবি দেখায়।
+    await syncDoctorAvatar(db, new ObjectId(userId), updatedUser.role, uploaded.url);
+
+    response.json({ success: true, data: serializeUserProfile(updatedUser) });
+  } catch (error) {
+    next(error);
+  }
 };
 
 router.post(
   "/me/avatar",
   privateNoStore,
   requireAuth,
-  avatarRateLimit,
+  avatarUploadRateLimit,
   express.raw({ type: "*/*", limit: MAX_AVATAR_BYTES }),
   uploadAvatarHandler,
-  avatarBodyErrorHandler,
+  imageBodyErrorHandler,
 );
 
 // সকল authenticated user নিজের profile দেখতে পারবে

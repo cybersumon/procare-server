@@ -12,7 +12,8 @@
     "lint": "eslint .",
     "test": "tsx --test tests/*.test.ts",
     "seed:admin": "tsx src/scripts/seed-admin.ts",
-    "seed:demo": "tsx src/scripts/seed-demo.ts"
+    "seed:demo": "tsx src/scripts/seed-demo.ts",
+    "seed:main": "tsx src/scripts/seed-main.ts"
   },
   "dependencies": {
     "@better-auth/mongo-adapter": "1.7.31",

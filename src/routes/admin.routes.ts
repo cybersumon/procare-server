@@ -1,8 +1,14 @@
-import { Router, type RequestHandler } from "express";
-import { ObjectId } from "mongodb";
+import express, { Router, type RequestHandler } from "express";
+import { ObjectId, type ClientSession, type Db } from "mongodb";
 import { z } from "zod";
 
 import { getMongoConnection } from "../config/database.js";
+import {
+  avatarUploadRateLimit,
+  imageBodyErrorHandler,
+  MAX_AVATAR_BYTES,
+} from "../lib/avatar.js";
+import { uploadRequestImage } from "../lib/image-upload.js";
 import {
   createFacilitySchema,
   ensureFacilityIndexes,
@@ -776,6 +782,7 @@ router.post("/facilities", async (request, response, next) => {
       ...(parsed.data.email !== undefined && { email: parsed.data.email }),
       ...(parsed.data.website !== undefined && { website: parsed.data.website }),
       ...(parsed.data.logoUrl !== undefined && { logoUrl: parsed.data.logoUrl }),
+      ...(parsed.data.imageUrl !== undefined && { imageUrl: parsed.data.imageUrl }),
       departmentIds: validDeptIds,
       status: "active",
       createdBy: adminObjectId,
@@ -896,6 +903,92 @@ router.patch("/facilities/:id/status", async (request, response, next) => {
     next(error);
   }
 });
+
+/**
+ * Admin doctor photo update — doctor_profiles.avatarUrl ও linked user.image একসাথে update করে।
+ * Doctor profile না থাকলে null ফেরত দেয়; caller 404 দেয়।
+ */
+export async function updateDoctorAvatarRecords(
+  db: Db,
+  doctorId: ObjectId,
+  avatarUrl: string,
+  session?: ClientSession,
+): Promise<{ userId: ObjectId | null } | null> {
+  const doctors = db.collection(DOCTOR_COLLECTION);
+  const doctor = await doctors.findOne(
+    { _id: doctorId },
+    { projection: { userId: 1 }, session },
+  );
+  if (!doctor) return null;
+
+  const now = new Date();
+  await doctors.updateOne(
+    { _id: doctorId },
+    { $set: { avatarUrl, updatedAt: now } },
+    { session },
+  );
+
+  const userId = doctor.userId instanceof ObjectId ? doctor.userId : null;
+  if (userId) {
+    await db.collection("user").updateOne(
+      { _id: userId },
+      { $set: { image: avatarUrl, updatedAt: now } },
+      { session },
+    );
+  }
+  return { userId };
+}
+
+// POST /api/admin/doctors/:id/avatar — admin-authorized doctor photo upload।
+router.post(
+  "/doctors/:id/avatar",
+  privateNoStore,
+  avatarUploadRateLimit,
+  express.raw({ type: "*/*", limit: MAX_AVATAR_BYTES }),
+  async (request: express.Request, response: express.Response, next: express.NextFunction) => {
+    try {
+      const id = request.params.id;
+      if (typeof id !== "string" || !ObjectId.isValid(id)) {
+        response.status(400).json({ success: false, message: "Invalid doctor ID." });
+        return;
+      }
+
+      const doctorId = new ObjectId(id);
+      const { client, db } = await getMongoConnection();
+      await ensureDoctorIndexes(db);
+
+      const existing = await db
+        .collection(DOCTOR_COLLECTION)
+        .findOne({ _id: doctorId }, { projection: { _id: 1 } });
+      if (!existing) {
+        response.status(404).json({ success: false, message: "Doctor profile not found." });
+        return;
+      }
+
+      // আপলোড ব্যর্থ হলে আগের doctor/user image অপরিবর্তিত থাকে।
+      const uploaded = await uploadRequestImage(request);
+      if (!uploaded.ok) {
+        response.status(uploaded.status).json({ success: false, message: uploaded.message });
+        return;
+      }
+
+      const session = client.startSession();
+      try {
+        await session.withTransaction(async () => {
+          const updated = await updateDoctorAvatarRecords(db, doctorId, uploaded.url, session);
+          if (!updated) throw new Error("Doctor profile disappeared during avatar update.");
+        });
+      } finally {
+        await session.endSession();
+      }
+
+      response.json({ success: true, data: { id: doctorId.toHexString(), avatarUrl: uploaded.url } });
+    } catch (error) {
+      next(error);
+    }
+  },
+  imageBodyErrorHandler,
+);
 
 router.patch("/doctors/:id/badge", async (request, response, next) => {
   try {

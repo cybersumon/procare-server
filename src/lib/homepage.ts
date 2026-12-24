@@ -271,6 +271,7 @@ async function resolveOrderedFacilities(db: Db, ids: ObjectId[]): Promise<Docume
       email: facility.email ?? null,
       website: facility.website ?? null,
       logoUrl: facility.logoUrl ?? null,
+      imageUrl: facility.imageUrl ?? null,
       departmentIds: facility.departmentIds.map(String),
       status: facility.status,
       createdAt: facility.createdAt,

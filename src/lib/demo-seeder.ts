@@ -37,8 +37,34 @@ import {
   ensureMembershipIndexes,
   FACILITY_MEMBERSHIP_COLLECTION,
 } from "./facility-memberships.js";
+import {
+  HOMEPAGE_CONFIG_COLLECTION,
+  HOMEPAGE_CONFIG_ID,
+  HOMEPAGE_LIMITS,
+} from "./homepage.js";
 
 export const DEMO_SEED_CONFIRMATION = "I_CONFIRM_PROCARE_DEMO_DATABASE";
+export const MAIN_SEED_CONFIRMATION = "I_CONFIRM_PROCARE_MAIN_DATABASE";
+export const MAIN_SEED_DATABASE_NAME = "procare_db";
+
+/** Main-database assignment seed-এর meaningful fictional operator ও patient নাম। */
+export const MAIN_OPERATOR_NAMES = [
+  "Nusrat Ara Begum",
+  "Kamrul Hasan",
+] as const;
+
+export const MAIN_PATIENT_NAMES = [
+  "Md. Rafiul Islam",
+  "Jannatul Ferdous",
+  "Abdullah Al Mamun",
+  "Sharmin Akter",
+  "Mehedi Hasan",
+  "Tanzila Rahman",
+  "Saiful Ahmed",
+  "Faria Sultana",
+  "Rakib Hossain",
+  "Sumaiya Karim",
+] as const;
 
 export const DEMO_SEED_TARGETS = {
   admins: 1,
@@ -56,9 +82,42 @@ export const DEMO_SEED_TARGETS = {
 } as const;
 
 export const DEMO_CLINICS = [
-  "ProCare Demo Clinic 1",
-  "ProCare Demo Clinic 2",
-  "ProCare Demo Clinic 3",
+  "ProCare Central Hospital",
+  "Everwell Medical Centre",
+  "Greenleaf Diagnostic & Specialist Centre",
+] as const;
+
+/**
+ * Fictional demonstration facilities — schema-supported type mapping:
+ * "Hospital" → "clinic" (no separate hospital type exists),
+ * "Clinic" → "clinic", "Diagnostic centre" → "diagnostic_center"।
+ * সব তথ্য কাল্পনিক; বাস্তব প্রতিষ্ঠান নয়।
+ */
+export const DEMO_FACILITIES = [
+  {
+    name: "ProCare Central Hospital",
+    type: "hospital" as const,
+    address: "House 12, Road 7, Dhanmondi, Dhaka 1205 (fictional demo address)",
+    city: "Dhaka",
+    description:
+      "Fictional demonstration multi-specialty hospital in Dhanmondi, Dhaka. Illustrative listing for the ProCare demo dataset; not a real healthcare facility.",
+  },
+  {
+    name: "Everwell Medical Centre",
+    type: "clinic" as const,
+    address: "House 24, Road 11, Gulshan 1, Dhaka 1212 (fictional demo address)",
+    city: "Dhaka",
+    description:
+      "Fictional demonstration outpatient clinic in Gulshan, Dhaka. Illustrative listing for the ProCare demo dataset; not a real healthcare facility.",
+  },
+  {
+    name: "Greenleaf Diagnostic & Specialist Centre",
+    type: "diagnostic_center" as const,
+    address: "House 8, Sector 4, Uttara, Dhaka 1230 (fictional demo address)",
+    city: "Dhaka",
+    description:
+      "Fictional demonstration diagnostic and specialist centre in Uttara, Dhaka. Illustrative listing for the ProCare demo dataset; not a real healthcare facility.",
+  },
 ] as const;
 
 const departmentSpecs = [
@@ -68,6 +127,110 @@ const departmentSpecs = [
   { specialty: "Neurology", conditionKeywords: ["brain", "nerves"] },
   { specialty: "Orthopedics", conditionKeywords: ["bone", "joint"] },
   { specialty: "Pediatrics", conditionKeywords: ["child", "children"] },
+] as const;
+
+/**
+ * Fictional demonstration doctor profiles — index অনুযায়ী departmentSpecs-এর
+ * ক্রমেই specialty বসে (Cardiology, Dermatology, General Medicine, Neurology,
+ * Orthopedics, Pediatrics, তারপর পুনরাবৃত্তি)। সব তথ্য কাল্পনিক; বাস্তব চিকিৎসক নন।
+ */
+const demoDoctorProfiles = [
+  {
+    name: "Dr. Farhana Rahman",
+    experienceYears: 15,
+    consultationFee: 1500,
+    qualifications: "MBBS, FCPS (Cardiology) — fictional demo credential",
+    bio: "Fictional demonstration cardiologist focused on preventive heart care, hypertension, and follow-up consultations. Not a real clinician.",
+    conditionsTreated: ["Hypertension", "Chest discomfort", "Heart rhythm concerns"],
+  },
+  {
+    name: "Dr. Arif Mahmud",
+    experienceYears: 12,
+    consultationFee: 1200,
+    qualifications: "MBBS, DDV — fictional demo credential",
+    bio: "Fictional demonstration dermatologist covering common skin concerns, allergies, and long-term skin care guidance. Not a real clinician.",
+    conditionsTreated: ["Acne", "Eczema", "Skin allergies"],
+  },
+  {
+    name: "Dr. Nusrat Jahan",
+    experienceYears: 10,
+    consultationFee: 800,
+    qualifications: "MBBS, FCPS (Medicine) — fictional demo credential",
+    bio: "Fictional demonstration general physician supporting routine checkups, fever, and chronic condition follow-ups. Not a real clinician.",
+    conditionsTreated: ["Fever", "Diabetes follow-up", "General checkup"],
+  },
+  {
+    name: "Dr. Tanvir Ahmed",
+    experienceYears: 18,
+    consultationFee: 1800,
+    qualifications: "MBBS, MD (Neurology) — fictional demo credential",
+    bio: "Fictional demonstration neurologist addressing headache, migraine, and nerve-related concerns. Not a real clinician.",
+    conditionsTreated: ["Migraine", "Headache", "Numbness"],
+  },
+  {
+    name: "Dr. Imran Hossain",
+    experienceYears: 14,
+    consultationFee: 1500,
+    qualifications: "MBBS, MS (Orthopedics) — fictional demo credential",
+    bio: "Fictional demonstration orthopedic specialist covering joint pain, sports injuries, and posture-related concerns. Not a real clinician.",
+    conditionsTreated: ["Joint pain", "Back pain", "Sports injury"],
+  },
+  {
+    name: "Dr. Sadia Karim",
+    experienceYears: 11,
+    consultationFee: 1000,
+    qualifications: "MBBS, FCPS (Pediatrics) — fictional demo credential",
+    bio: "Fictional demonstration pediatrician supporting child growth, vaccination schedules, and common childhood illnesses. Not a real clinician.",
+    conditionsTreated: ["Child fever", "Growth checkup", "Vaccination guidance"],
+  },
+  {
+    name: "Dr. Mahmud Hasan",
+    experienceYears: 20,
+    consultationFee: 2000,
+    qualifications: "MBBS, MD (Cardiology) — fictional demo credential",
+    bio: "Fictional demonstration cardiologist with a focus on cardiac risk assessment and long-term heart health planning. Not a real clinician.",
+    conditionsTreated: ["Cardiac risk assessment", "High cholesterol", "Palpitations"],
+  },
+  {
+    name: "Dr. Tasnim Akter",
+    experienceYears: 8,
+    consultationFee: 1000,
+    qualifications: "MBBS, DDV — fictional demo credential",
+    bio: "Fictional demonstration dermatologist covering hair fall, pigmentation, and routine skin consultations. Not a real clinician.",
+    conditionsTreated: ["Hair fall", "Pigmentation", "Skin rash"],
+  },
+  {
+    name: "Dr. Samiul Islam",
+    experienceYears: 9,
+    consultationFee: 800,
+    qualifications: "MBBS, FCPS (Medicine) — fictional demo credential",
+    bio: "Fictional demonstration general physician supporting seasonal illness, fatigue, and preventive health advice. Not a real clinician.",
+    conditionsTreated: ["Seasonal illness", "Fatigue", "Preventive checkup"],
+  },
+  {
+    name: "Dr. Nabila Chowdhury",
+    experienceYears: 13,
+    consultationFee: 1500,
+    qualifications: "MBBS, MD (Neurology) — fictional demo credential",
+    bio: "Fictional demonstration neurologist covering dizziness, sleep-related concerns, and nerve pain evaluation. Not a real clinician.",
+    conditionsTreated: ["Dizziness", "Nerve pain", "Sleep concerns"],
+  },
+  {
+    name: "Dr. Fahim Kabir",
+    experienceYears: 16,
+    consultationFee: 1600,
+    qualifications: "MBBS, MS (Orthopedics) — fictional demo credential",
+    bio: "Fictional demonstration orthopedic specialist supporting fracture recovery, knee pain, and mobility concerns. Not a real clinician.",
+    conditionsTreated: ["Knee pain", "Fracture recovery", "Mobility concerns"],
+  },
+  {
+    name: "Dr. Samira Haque",
+    experienceYears: 12,
+    consultationFee: 1200,
+    qualifications: "MBBS, FCPS (Pediatrics) — fictional demo credential",
+    bio: "Fictional demonstration pediatrician supporting newborn care guidance, feeding questions, and child development checks. Not a real clinician.",
+    conditionsTreated: ["Newborn care", "Feeding guidance", "Development checkup"],
+  },
 ] as const;
 
 type DemoSeedMode = "dry-run" | "apply";
@@ -124,6 +287,7 @@ export interface DemoSeedSummary {
     availabilitySlots: DemoSeedStats;
     appointments: DemoSeedStats;
     supportTickets: DemoSeedStats;
+    homepageConfig: DemoSeedStats;
   };
   clinicLabels: number;
   skippedTargets: {
@@ -163,22 +327,33 @@ export function createDeterministicUuid(seedKey: string): string {
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 
-export function buildDemoSeedUsers(adminEmail: string, passwords: {
-  admin: string;
-  operator: string;
-  patient: string;
-  doctor: string;
-}): DemoSeedUser[] {
-  const users: DemoSeedUser[] = [
-    {
+export function buildDemoSeedUsers(
+  adminEmail: string,
+  passwords: {
+    admin: string;
+    operator: string;
+    patient: string;
+    doctor: string;
+  },
+  options: {
+    includeAdmin?: boolean;
+    operatorNames?: readonly string[];
+    patientNames?: readonly string[];
+  } = {},
+): DemoSeedUser[] {
+  const includeAdmin = options.includeAdmin ?? true;
+  const users: DemoSeedUser[] = [];
+
+  if (includeAdmin) {
+    users.push({
       key: "s17:user:admin:01",
       id: createDeterministicObjectId("s17:user:admin:01"),
       email: adminEmail.trim().toLowerCase(),
       name: "Demo Admin",
       role: "admin",
       password: passwords.admin,
-    },
-  ];
+    });
+  }
 
   for (let index = 1; index <= DEMO_SEED_TARGETS.operators; index += 1) {
     const key = `s17:user:operator:${String(index).padStart(2, "0")}`;
@@ -186,7 +361,7 @@ export function buildDemoSeedUsers(adminEmail: string, passwords: {
       key,
       id: createDeterministicObjectId(key),
       email: `operator-${String(index).padStart(2, "0")}@demo.procare.test`,
-      name: `Demo Operator ${String(index).padStart(2, "0")}`,
+      name: options.operatorNames?.[index - 1] ?? `Demo Operator ${String(index).padStart(2, "0")}`,
       role: "operator",
       password: passwords.operator,
     });
@@ -198,7 +373,7 @@ export function buildDemoSeedUsers(adminEmail: string, passwords: {
       key,
       id: createDeterministicObjectId(key),
       email: `patient-${String(index).padStart(2, "0")}@demo.procare.test`,
-      name: `Demo Patient ${String(index).padStart(2, "0")}`,
+      name: options.patientNames?.[index - 1] ?? `Demo Patient ${String(index).padStart(2, "0")}`,
       role: "user",
       password: passwords.patient,
     });
@@ -206,11 +381,12 @@ export function buildDemoSeedUsers(adminEmail: string, passwords: {
 
   for (let index = 1; index <= DEMO_SEED_TARGETS.doctors; index += 1) {
     const key = `s17:user:doctor:${String(index).padStart(2, "0")}`;
+    const profile = demoDoctorProfiles[index - 1];
     users.push({
       key,
       id: createDeterministicObjectId(key),
       email: `doctor-${String(index).padStart(2, "0")}@demo.procare.test`,
-      name: `Demo Doctor ${String(index).padStart(2, "0")}`,
+      name: profile?.name ?? `Demo Doctor ${String(index).padStart(2, "0")}`,
       role: "doctor",
       password: passwords.doctor,
     });
@@ -423,25 +599,26 @@ function createDemoDoctorProfile(
 ): DemoDocument {
   const number = String(index + 1).padStart(2, "0");
   const key = `s17:doctor-profile:${number}`;
+  const profile = demoDoctorProfiles[index];
   return {
     _id: createDeterministicObjectId(key),
     demoSeedKey: key,
     userId,
-    name: user.name,
+    name: profile?.name ?? user.name,
     specialty: String(department.specialty),
     clinic: DEMO_CLINICS[index % DEMO_CLINICS.length] ?? DEMO_CLINICS[0],
     city: "Dhaka",
-    qualifications: "Demo-only profile; not a real qualification.",
+    qualifications: profile?.qualifications ?? "Fictional demo credential.",
     registrationNumber: `DEMO-NOT-VALID-REG-${number}`,
-    consultationFee: 500 + (index % 6) * 100,
+    consultationFee: profile?.consultationFee ?? 500 + (index % 6) * 100,
     credentialDocument: {
       label: "Synthetic demo placeholder",
       reference: "Not a real credential; demo database only.",
     },
-    bio: "Synthetic demo profile; not a real clinician.",
-    experienceYears: 0,
+    bio: profile?.bio ?? "Fictional demonstration profile; not a real clinician.",
+    experienceYears: profile?.experienceYears ?? 0,
     languages: ["Bengali", "English"],
-    conditionsTreated: [],
+    conditionsTreated: profile ? [...profile.conditionsTreated] : [],
     verificationStatus: "approved",
     verifiedBadge: true,
     rejectionReason: null,
@@ -580,13 +757,20 @@ export async function seedDemoDatabase(input: {
   adminEmail: string;
   passwords: { admin: string; operator: string; patient: string; doctor: string };
   now?: Date;
+  /** Main-database assignment seed-এর জন্য: existing admin preserve করে meaningful নাম ব্যবহার। */
+  includeAdmin?: boolean;
+  operatorNames?: readonly string[];
+  patientNames?: readonly string[];
+  /** Existing admin account-এর ObjectId (main DB-তে admin আগে থেকেই থাকতে পারে)। */
+  existingAdminId?: ObjectId;
 }): Promise<DemoSeedSummary> {
   const now = input.now ?? new Date();
+  const includeAdmin = input.includeAdmin ?? true;
   const summary: DemoSeedSummary = {
     mode: input.mode,
     entities: {
       users: createStats(
-        DEMO_SEED_TARGETS.admins +
+        (includeAdmin ? DEMO_SEED_TARGETS.admins : 0) +
         DEMO_SEED_TARGETS.operators +
         DEMO_SEED_TARGETS.patients +
         DEMO_SEED_TARGETS.doctors,
@@ -597,6 +781,7 @@ export async function seedDemoDatabase(input: {
       doctorProfiles: createStats(DEMO_SEED_TARGETS.doctors),
       availabilitySlots: createStats(DEMO_SEED_TARGETS.availabilitySlots),
       appointments: createStats(DEMO_SEED_TARGETS.appointments),
+      homepageConfig: createStats(1),
       supportTickets: createStats(DEMO_SEED_TARGETS.supportTickets),
     },
     clinicLabels: 0,
@@ -632,7 +817,11 @@ export async function seedDemoDatabase(input: {
     ]);
   }
 
-  const users = buildDemoSeedUsers(input.adminEmail, input.passwords);
+  const users = buildDemoSeedUsers(input.adminEmail, input.passwords, {
+    includeAdmin,
+    operatorNames: input.operatorNames,
+    patientNames: input.patientNames,
+  });
   const userIds = new Map<string, ObjectId>();
   const userStats = summary.entities.users;
   for (const seed of users) {
@@ -647,7 +836,7 @@ export async function seedDemoDatabase(input: {
     now,
     summary.entities.departments,
   );
-  const adminId = userIds.get("s17:user:admin:01");
+  const adminId = userIds.get("s17:user:admin:01") ?? input.existingAdminId;
   if (!adminId) throw new Error("Demo administrator identity is unavailable.");
 
   // Demo facility (clinic) — doctor affiliation ও public discovery-র জন্য।
@@ -656,16 +845,18 @@ export async function seedDemoDatabase(input: {
   for (let index = 0; index < DEMO_SEED_TARGETS.clinics; index += 1) {
     const number = String(index + 1).padStart(2, "0");
     const key = `s17:facility:${number}`;
-    const name = DEMO_CLINICS[index] ?? DEMO_CLINICS[0];
+    const spec = DEMO_FACILITIES[index] ?? DEMO_FACILITIES[0];
+    const name = spec.name;
     const facilityId = createDeterministicObjectId(key);
     const expected: DemoDocument = {
       _id: facilityId,
       demoSeedKey: key,
       name,
       slug: generateSlug(name) || facilityId.toHexString(),
-      type: "clinic",
-      address: `Demo-only address ${number}, Dhaka`,
-      city: "Dhaka",
+      type: spec.type,
+      description: spec.description,
+      address: spec.address,
+      city: spec.city,
       departmentIds: departments.map((d) => d._id),
       status: "active",
       createdBy: adminId,
@@ -730,6 +921,59 @@ export async function seedDemoDatabase(input: {
       addResult(summary.entities.doctorAffiliations, affiliationResult.result);
     } else {
       summary.entities.doctorAffiliations.unavailable += 1;
+    }
+  }
+
+  // Homepage configuration singleton — deterministic curated selections।
+  // Doctor index round-robin department অনুযায়ী, তাই প্রথম ৬ জন একেকটি specialty-তে।
+  const homepageConfigKey = "s17:homepage-config:01";
+  const featuredDoctors = doctorProfiles.slice(0, HOMEPAGE_LIMITS.featuredSpecialists);
+  const heroDoctors = featuredDoctors.slice(0, 4);
+  const featuredFacilities = facilities.slice(0, HOMEPAGE_LIMITS.featuredFacilities);
+  // Homepage config-এর _id string ("homepage") — তাই typed collection ব্যবহার করি।
+  const homepageCollection = input.db.collection<{ _id: string } & Document>(
+    HOMEPAGE_CONFIG_COLLECTION,
+  );
+  const existingHomepage = await homepageCollection.findOne({ _id: HOMEPAGE_CONFIG_ID });
+
+  if (existingHomepage) {
+    if (existingHomepage.demoSeedKey === homepageConfigKey) {
+      addResult(summary.entities.homepageConfig, "existing");
+    } else {
+      // Manually customized বা unrelated configuration কখনো overwrite করি না।
+      summary.entities.homepageConfig.unavailable += 1;
+    }
+  } else if (
+    heroDoctors.length < 4 ||
+    featuredDoctors.length < HOMEPAGE_LIMITS.featuredSpecialists ||
+    featuredFacilities.length < DEMO_SEED_TARGETS.clinics
+  ) {
+    summary.entities.homepageConfig.unavailable += 1;
+  } else if (input.mode === "dry-run") {
+    addResult(summary.entities.homepageConfig, "would_create");
+  } else {
+    // Homepage config-এর _id string ("homepage"), ObjectId নয় — তাই আলাদা shape।
+    const homepageDocument: { _id: string } & Document = {
+      _id: HOMEPAGE_CONFIG_ID,
+      demoSeedKey: homepageConfigKey,
+      heroDoctorIds: heroDoctors.map((doctor) => doctor._id),
+      featuredSpecialistIds: featuredDoctors.map((doctor) => doctor._id),
+      featuredFacilityIds: featuredFacilities.map((facility) => facility._id),
+      updatedBy: adminId,
+      createdAt: now,
+      updatedAt: now,
+    };
+    try {
+      await homepageCollection.insertOne(homepageDocument);
+      addResult(summary.entities.homepageConfig, "created");
+    } catch (error) {
+      if (!isDuplicateKeyError(error)) throw error;
+      const raced = await homepageCollection.findOne({ _id: HOMEPAGE_CONFIG_ID });
+      if (raced?.demoSeedKey === homepageConfigKey) {
+        addResult(summary.entities.homepageConfig, "existing");
+      } else {
+        summary.entities.homepageConfig.unavailable += 1;
+      }
     }
   }
 

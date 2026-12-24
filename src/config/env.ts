@@ -24,6 +24,24 @@ export interface DatabaseConfig {
   databaseName: string;
 }
 
+/**
+ * ঐচ্ছিক MONGODB_DNS_SERVERS resolver বসায় — API ও demo seeder উভয়ই একই
+ * initialization ব্যবহার করে, যাতে SRV lookup একই DNS path দিয়ে যায়।
+ */
+function applyConfiguredDnsServers(rawServers: string | string[] | undefined): void {
+  if (!rawServers) return;
+  const dnsServers = Array.isArray(rawServers)
+    ? rawServers.map((server) => server.trim())
+    : rawServers.split(",").map((server) => server.trim());
+  if (!dnsServers.every((server) => isIP(server) !== 0)) return;
+  const dnsServerKey = dnsServers.join(",");
+  if (appliedDnsServers !== dnsServerKey) {
+    // MongoDB-এর প্রথম SRV lookup শুরু হওয়ার আগেই ঐচ্ছিক resolver বসাই।
+    setServers(dnsServers);
+    appliedDnsServers = dnsServerKey;
+  }
+}
+
 export function getDatabaseConfig(): DatabaseConfig {
   // কেবল ডেটাবেস ব্যবহারের সময় স্থানীয় .env লোড ও প্রয়োজনীয় মান যাচাই করি।
   loadDotenv({ quiet: true });
@@ -34,15 +52,7 @@ export function getDatabaseConfig(): DatabaseConfig {
     throw new Error(`MongoDB configuration missing or invalid: ${fields.join(", ")}.`);
   }
 
-  const dnsServers = result.data.MONGODB_DNS_SERVERS;
-  if (dnsServers) {
-    const dnsServerKey = dnsServers.join(",");
-    if (appliedDnsServers !== dnsServerKey) {
-      // MongoDB-এর প্রথম SRV lookup শুরু হওয়ার আগেই ঐচ্ছিক resolver বসাই।
-      setServers(dnsServers);
-      appliedDnsServers = dnsServerKey;
-    }
-  }
+  applyConfiguredDnsServers(result.data.MONGODB_DNS_SERVERS);
 
   return {
     uri: result.data.MONGODB_URI,
@@ -435,5 +445,88 @@ export function parseDemoSeedConfig(
 
 export function getDemoSeedConfig(): DemoSeedConfig {
   loadDotenv({ quiet: true });
+  // Demo seeder-ও API-র মতো একই DNS resolver initialization পায় (SRV lookup fix)।
+  applyConfiguredDnsServers(process.env.MONGODB_DNS_SERVERS);
   return parseDemoSeedConfig();
+}
+
+// ───────────────────────────────────────────────
+// Main-database assignment seed config (procare_db)
+// ───────────────────────────────────────────────
+
+const mainSeedConfigSchema = z.object({
+  MONGODB_URI: z.string().trim().regex(/^mongodb(?:\+srv)?:\/\//),
+  MONGODB_DB_NAME: z.literal("procare_db"),
+  BETTER_AUTH_SECRET: z.string().min(32),
+  BETTER_AUTH_URL: z.url(),
+  ADMIN_EMAIL: z.email(),
+  ADMIN_PASSWORD: z.string().min(8),
+  // Dry-run-এ password লাগে না; apply-এর আগে seed-main script আলাদা করে যাচাই করে।
+  MAIN_SEED_OPERATOR_PASSWORD: z.string().min(8).optional(),
+  MAIN_SEED_PATIENT_PASSWORD: z.string().min(8).optional(),
+  MAIN_SEED_DOCTOR_PASSWORD: z.string().min(8).optional(),
+  MAIN_SEED_CONFIRM: z.string().optional(),
+  NODE_ENV: z.string().optional(),
+});
+
+export interface MainSeedConfig {
+  mongodbUri: string;
+  databaseName: "procare_db";
+  betterAuthSecret: string;
+  betterAuthUrl: string;
+  adminEmail: string;
+  adminPassword: string;
+  operatorPassword: string | undefined;
+  patientPassword: string | undefined;
+  doctorPassword: string | undefined;
+  confirmation: string | undefined;
+}
+
+/**
+ * Main application database (procare_db) assignment seed config।
+ * Demo seeder-এর safety guard অপরিবর্তিত; এখানে exact DB name ও explicit confirmation যাচাই হয়।
+ */
+export function parseMainSeedConfig(
+  environment: Record<string, string | undefined> = process.env,
+): MainSeedConfig {
+  const parsed = mainSeedConfigSchema.safeParse(environment);
+  if (!parsed.success) {
+    const fields = [...new Set(parsed.error.issues.map((issue) => issue.path[0]))];
+    throw new Error(`Main seed configuration missing or invalid: ${fields.join(", ")}.`);
+  }
+
+  if (parsed.data.NODE_ENV === "production") {
+    throw new Error("Main database seeding is disabled when NODE_ENV is production.");
+  }
+
+  let targetUrl: URL;
+  try {
+    targetUrl = new URL(parsed.data.MONGODB_URI);
+  } catch {
+    throw new Error("Main MongoDB URI is invalid.");
+  }
+
+  // URI path হয় খালি ("/") নয়তো exact "/procare_db" হতে হবে; অন্য কোনো DB path গ্রহণযোগ্য নয়।
+  if (targetUrl.pathname !== "/" && targetUrl.pathname !== "/procare_db") {
+    throw new Error("Main MongoDB URI must target the procare_db database path.");
+  }
+
+  return {
+    mongodbUri: parsed.data.MONGODB_URI,
+    databaseName: parsed.data.MONGODB_DB_NAME,
+    betterAuthSecret: parsed.data.BETTER_AUTH_SECRET,
+    betterAuthUrl: parsed.data.BETTER_AUTH_URL,
+    adminEmail: parsed.data.ADMIN_EMAIL.trim().toLowerCase(),
+    adminPassword: parsed.data.ADMIN_PASSWORD,
+    operatorPassword: parsed.data.MAIN_SEED_OPERATOR_PASSWORD,
+    patientPassword: parsed.data.MAIN_SEED_PATIENT_PASSWORD,
+    doctorPassword: parsed.data.MAIN_SEED_DOCTOR_PASSWORD,
+    confirmation: parsed.data.MAIN_SEED_CONFIRM,
+  };
+}
+
+export function getMainSeedConfig(): MainSeedConfig {
+  loadDotenv({ quiet: true });
+  applyConfiguredDnsServers(process.env.MONGODB_DNS_SERVERS);
+  return parseMainSeedConfig();
 }

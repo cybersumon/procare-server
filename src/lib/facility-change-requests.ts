@@ -21,6 +21,7 @@ export interface ProposedFacilityChanges {
   website?: string;
   description?: string;
   logoUrl?: string;
+  imageUrl?: string;
 }
 
 export interface FacilityChangeRequestDocument extends Document {
@@ -58,6 +59,7 @@ export const createChangeRequestSchema = z
     website: z.url().max(300).optional(),
     description: z.string().trim().max(1000).optional(),
     logoUrl: z.url().max(500).optional(),
+    imageUrl: z.url().max(500).optional(),
   })
   .strict()
   .refine((data) => Object.keys(data).length > 0, {

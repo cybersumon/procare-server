@@ -72,7 +72,8 @@ test("publicFacilityQuerySchema validates filters and allowlists sort", () => {
   assert.equal(defaults.limit, 12);
   assert.equal(defaults.sort, "name_asc");
   assert.equal(publicFacilityQuerySchema.safeParse({ sort: "$where" }).success, false);
-  assert.equal(publicFacilityQuerySchema.safeParse({ type: "hospital" }).success, false);
+  assert.ok(publicFacilityQuerySchema.safeParse({ type: "hospital" }).success);
+  assert.equal(publicFacilityQuerySchema.safeParse({ type: "pharmacy" }).success, false);
   assert.equal(publicFacilityQuerySchema.safeParse({ limit: "51" }).success, false);
   assert.deepEqual(getPublicFacilitySort("name_asc"), { name: 1, _id: 1 });
   assert.deepEqual(getPublicFacilitySort("newest"), { createdAt: -1, _id: -1 });

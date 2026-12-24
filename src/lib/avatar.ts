@@ -1,4 +1,11 @@
+import type { ErrorRequestHandler, RequestHandler } from "express";
 import { z } from "zod";
+
+import {
+  createAccountRateLimitPolicy,
+  createRateLimitMiddleware,
+  getConfiguredRateLimitConfig,
+} from "./rate-limits.js";
 
 export const MAX_AVATAR_BYTES = 2 * 1024 * 1024;
 export const ALLOWED_AVATAR_MIME_TYPES = ["image/jpeg", "image/png", "image/webp"] as const;
@@ -11,10 +18,33 @@ export function parseAvatarMimeType(contentType: string): AvatarMimeType | null 
 
 export class InvalidAvatarError extends Error {
   constructor() {
-    super("Avatar must be a JPEG, PNG, or WebP image no larger than 2 MiB.");
+    super("Image must be a JPEG, PNG, or WebP image no larger than 2 MiB.");
     this.name = "InvalidAvatarError";
   }
 }
+
+/** Avatar/photo/facility image upload-এর জন্য একই account-scoped rate limit। */
+export const avatarUploadRateLimit: RequestHandler = createRateLimitMiddleware((request) =>
+  createAccountRateLimitPolicy(
+    request.authUser?.id,
+    "avatar-upload",
+    getConfiguredRateLimitConfig().avatarUpload,
+  ),
+);
+
+/** Raw image body 2 MiB limit ছাড়ালে 413 ফেরত দেয়। */
+export const imageBodyErrorHandler: ErrorRequestHandler = (error, _request, response, next) => {
+  if (
+    typeof error === "object" &&
+    error !== null &&
+    "type" in error &&
+    error.type === "entity.too.large"
+  ) {
+    response.status(413).json({ success: false, message: "Image exceeds the 2 MiB limit." });
+    return;
+  }
+  next(error);
+};
 
 export class AvatarProviderUnavailableError extends Error {
   constructor() {

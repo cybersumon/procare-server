@@ -13,6 +13,7 @@ import {
   validateAvatarImage,
 } from "../src/lib/avatar.js";
 import { serializeUserProfile, userProfilePatchSchema } from "../src/lib/user-profile.js";
+import { syncDoctorAvatar } from "../src/routes/user.routes.js";
 
 const pngImage = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 
@@ -122,6 +123,33 @@ test("ImgBB requests use a 10-second timeout and keep aborts on the controlled u
 
   assert.equal(timeoutMilliseconds, 10_000);
   assert.equal(receivedSignal, controller.signal);
+});
+
+test("doctor avatar upload synchronizes doctor_profiles.avatarUrl by userId", async () => {
+  const updates: Array<{ collection: string; filter: unknown; update: unknown }> = [];
+  const db = {
+    collection: (name: string) => ({
+      updateOne: async (filter: unknown, update: unknown) => {
+        updates.push({ collection: name, filter, update });
+        return { matchedCount: 1, modifiedCount: 1 };
+      },
+    }),
+  } as unknown as Parameters<typeof syncDoctorAvatar>[0];
+
+  const doctorUserId = new ObjectId();
+  const avatarUrl = "https://i.ibb.co/example/doctor.png";
+  await syncDoctorAvatar(db, doctorUserId, "doctor", avatarUrl);
+
+  assert.equal(updates.length, 1);
+  assert.equal(updates[0]?.collection, "doctor_profiles");
+  assert.deepEqual(updates[0]?.filter, { userId: doctorUserId });
+  const set = (updates[0]?.update as { $set: Record<string, unknown> }).$set;
+  assert.equal(set.avatarUrl, avatarUrl);
+  assert.ok(set.updatedAt instanceof Date);
+
+  // Non-doctor account-এ doctor_profiles update হয় না।
+  await syncDoctorAvatar(db, new ObjectId(), "user", avatarUrl);
+  assert.equal(updates.length, 1);
 });
 
 test("profile, avatar, contact retry, and admin ticket routes are private where required", async (context) => {

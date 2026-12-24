@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
+import dns from "node:dns";
 import test from "node:test";
-import type { Collection, Db, Document } from "mongodb";
+import { ObjectId, type Collection, type Db, type Document } from "mongodb";
 
 import {
   assertDemoSeedWriteConfirmed,
@@ -12,8 +13,16 @@ import {
   isDemoSlotAvailable,
   parseDemoSeedMode,
   seedDemoDatabase,
+  type DemoAuthAdapter,
 } from "../src/lib/demo-seeder.js";
-import { parseDemoSeedConfig } from "../src/config/env.js";
+import { getDemoSeedConfig, parseDemoSeedConfig } from "../src/config/env.js";
+import {
+  HOMEPAGE_CONFIG_COLLECTION,
+  HOMEPAGE_CONFIG_ID,
+  HOMEPAGE_LIMITS,
+} from "../src/lib/homepage.js";
+import { DOCTOR_COLLECTION } from "../src/lib/doctor-verification.js";
+import { FACILITY_COLLECTION } from "../src/lib/facilities.js";
 
 function validDemoEnvironment(): Record<string, string> {
   return {
@@ -32,13 +41,13 @@ function validDemoEnvironment(): Record<string, string> {
 }
 
 function createMemoryCollection(): {
-  collection: Pick<Collection<Document>, "findOne" | "insertOne">;
+  collection: Pick<Collection<Document>, "findOne" | "insertOne" | "createIndex">;
   documents: Document[];
   getInsertCount: () => number;
 } {
   const documents: Document[] = [];
   let insertCount = 0;
-  const collection: Pick<Collection<Document>, "findOne" | "insertOne"> = {
+  const collection: Pick<Collection<Document>, "findOne" | "insertOne" | "createIndex"> = {
     findOne: async (filter) => {
       const found = documents.find((document) =>
         Object.entries(filter).every(([key, value]) => {
@@ -63,8 +72,58 @@ function createMemoryCollection(): {
       documents.push({ ...document });
       return { acknowledged: true, insertedId: document._id };
     },
+    createIndex: async () => "ok",
   };
   return { collection, documents, getInsertCount: () => insertCount };
+}
+
+function createMemoryDb(): {
+  db: Db;
+  collections: Map<string, ReturnType<typeof createMemoryCollection>>;
+} {
+  const collections = new Map<string, ReturnType<typeof createMemoryCollection>>();
+  const db = {
+    collection(name: string) {
+      let memory = collections.get(name);
+      if (!memory) {
+        memory = createMemoryCollection();
+        collections.set(name, memory);
+      }
+      return memory.collection;
+    },
+  } as unknown as Db;
+  return { db, collections };
+}
+
+function createFakeAuth(db: Db): DemoAuthAdapter {
+  const credentials = new Map<string, string>();
+  return {
+    hashPassword: async (password) => `hashed:${password}`,
+    createUser: async (user) => {
+      // Better Auth-এর মতো "user" collection-এ persist করি, যাতে seeder যাচাই করতে পারে।
+      await db.collection("user").insertOne({
+        _id: new ObjectId(user.id),
+        id: user.id,
+        email: user.email,
+        name: user.name,
+        image: user.image,
+        emailVerified: user.emailVerified,
+        role: user.role,
+        accountStatus: user.accountStatus,
+        tokenVersion: user.tokenVersion,
+        demoSeedKey: user.demoSeedKey,
+      });
+      return { id: user.id };
+    },
+    findCredentialAccount: async (userId) => {
+      const password = credentials.get(userId);
+      return password ? { password } : null;
+    },
+    linkCredentialAccount: async (account) => {
+      credentials.set(account.userId, account.password);
+      return { acknowledged: true };
+    },
+  };
 }
 
 test("demo seeding defaults to dry-run and requires explicit apply confirmation", () => {
@@ -115,6 +174,40 @@ test("demo target validation rejects production and non-demo remote hosts", () =
   const missingApprovedHost = { ...validDemoEnvironment() };
   delete missingApprovedHost.DEMO_MONGODB_ALLOWED_HOST;
   assert.throws(() => parseDemoSeedConfig(missingApprovedHost), /DEMO_MONGODB_ALLOWED_HOST/i);
+});
+
+test("demo seed config applies configured DNS servers like the API config", () => {
+  const originalDns = process.env.MONGODB_DNS_SERVERS;
+  const originalDemo = {
+    DEMO_MONGODB_URI: process.env.DEMO_MONGODB_URI,
+    DEMO_MONGODB_ALLOWED_HOST: process.env.DEMO_MONGODB_ALLOWED_HOST,
+    DEMO_MONGODB_DB_NAME: process.env.DEMO_MONGODB_DB_NAME,
+    DEMO_BETTER_AUTH_SECRET: process.env.DEMO_BETTER_AUTH_SECRET,
+    DEMO_BETTER_AUTH_URL: process.env.DEMO_BETTER_AUTH_URL,
+    DEMO_ADMIN_EMAIL: process.env.DEMO_ADMIN_EMAIL,
+    DEMO_ADMIN_PASSWORD: process.env.DEMO_ADMIN_PASSWORD,
+    DEMO_OPERATOR_PASSWORD: process.env.DEMO_OPERATOR_PASSWORD,
+    DEMO_PATIENT_PASSWORD: process.env.DEMO_PATIENT_PASSWORD,
+    DEMO_DOCTOR_PASSWORD: process.env.DEMO_DOCTOR_PASSWORD,
+  };
+  const originalServers = dns.getServers();
+
+  try {
+    Object.assign(process.env, validDemoEnvironment());
+    process.env.MONGODB_DNS_SERVERS = "1.1.1.1,8.8.8.8";
+
+    const config = getDemoSeedConfig();
+    assert.equal(config.databaseName, "procare_demo");
+    assert.deepEqual(dns.getServers(), ["1.1.1.1", "8.8.8.8"]);
+  } finally {
+    if (originalDns === undefined) delete process.env.MONGODB_DNS_SERVERS;
+    else process.env.MONGODB_DNS_SERVERS = originalDns;
+    for (const [key, value] of Object.entries(originalDemo)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    dns.setServers(originalServers);
+  }
 });
 
 test("demo identity references and account counts are deterministic", () => {
@@ -188,17 +281,7 @@ test("demo appointments only use future, available schedule slots", () => {
 });
 
 test("dry-run reports safe fixture targets without database writes", async () => {
-  const collections = new Map<string, ReturnType<typeof createMemoryCollection>>();
-  const db = {
-    collection(name: string) {
-      let memory = collections.get(name);
-      if (!memory) {
-        memory = createMemoryCollection();
-        collections.set(name, memory);
-      }
-      return memory.collection;
-    },
-  } as unknown as Db;
+  const { db, collections } = createMemoryDb();
 
   const summary = await seedDemoDatabase({
     db,
@@ -220,6 +303,7 @@ test("dry-run reports safe fixture targets without database writes", async () =>
   assert.equal(summary.entities.availabilitySlots.availableNow, 60);
   assert.equal(summary.entities.appointments.wouldCreate, 30);
   assert.equal(summary.entities.supportTickets.wouldCreate, 5);
+  assert.equal(summary.entities.homepageConfig.wouldCreate, 1);
   assert.equal(summary.clinicLabels, 3);
   assert.equal(summary.skippedTargets.payments.seeded, 0);
   assert.equal(summary.skippedTargets.reviews.seeded, 0);
@@ -231,4 +315,181 @@ test("dry-run reports safe fixture targets without database writes", async () =>
     ),
     0,
   );
+});
+
+test("apply creates deterministic homepage configuration with eligible selections", async () => {
+  const { db, collections } = createMemoryDb();
+  const now = new Date("2026-12-22T00:00:00.000Z");
+  const summary = await seedDemoDatabase({
+    db,
+    auth: createFakeAuth(db),
+    mode: "apply",
+    adminEmail: "admin@demo.procare.test",
+    passwords: {
+      admin: "synthetic-admin-password",
+      operator: "synthetic-operator-password",
+      patient: "synthetic-patient-password",
+      doctor: "synthetic-doctor-password",
+    },
+    now,
+  });
+
+  assert.equal(summary.entities.homepageConfig.created, 1);
+  const homepageDocs = collections.get(HOMEPAGE_CONFIG_COLLECTION)?.documents ?? [];
+  assert.equal(homepageDocs.length, 1);
+  const config = homepageDocs[0] as Document;
+  assert.equal(config._id, HOMEPAGE_CONFIG_ID);
+  assert.equal(config.demoSeedKey, "s17:homepage-config:01");
+  assert.ok(config.updatedBy);
+  assert.ok(config.createdAt instanceof Date);
+  assert.ok(config.updatedAt instanceof Date);
+
+  const heroIds = config.heroDoctorIds as unknown[];
+  const specialistIds = config.featuredSpecialistIds as unknown[];
+  const facilityIds = config.featuredFacilityIds as unknown[];
+  assert.equal(heroIds.length, 4);
+  assert.equal(specialistIds.length, HOMEPAGE_LIMITS.featuredSpecialists);
+  assert.equal(facilityIds.length, 3);
+  assert.ok(heroIds.length <= HOMEPAGE_LIMITS.heroDoctors);
+  assert.ok(facilityIds.length <= HOMEPAGE_LIMITS.featuredFacilities);
+
+  // Featured specialists — ৬টি ভিন্ন specialty, curated ordering।
+  const doctors = collections.get(DOCTOR_COLLECTION)?.documents ?? [];
+  const doctorById = new Map(doctors.map((doctor) => [String(doctor._id), doctor]));
+  const specialties = specialistIds.map((id) => String(doctorById.get(String(id))?.specialty));
+  assert.equal(new Set(specialties).size, 6);
+  assert.deepEqual(specialties, [
+    "Cardiology",
+    "Dermatology",
+    "General Medicine",
+    "Neurology",
+    "Orthopedics",
+    "Pediatrics",
+  ]);
+  // Hero doctors — প্রথম ৪ জন, একই curated ordering।
+  assert.deepEqual(heroIds.map(String), specialistIds.slice(0, 4).map(String));
+
+  // সব referenced doctor approved + verified; facility active।
+  for (const id of specialistIds) {
+    const doctor = doctorById.get(String(id));
+    assert.equal(doctor?.verificationStatus, "approved");
+    assert.equal(doctor?.verifiedBadge, true);
+  }
+  const facilities = collections.get(FACILITY_COLLECTION)?.documents ?? [];
+  const facilityById = new Map(facilities.map((facility) => [String(facility._id), facility]));
+  for (const id of facilityIds) {
+    assert.equal(facilityById.get(String(id))?.status, "active");
+  }
+
+  // Deterministic IDs — একই seedKey থেকে একই ObjectId।
+  assert.equal(
+    String(heroIds[0]),
+    String(createDeterministicObjectId("s17:doctor-profile:01")),
+  );
+});
+
+test("apply creates professional fictional facility dataset with matching doctor clinics", async () => {
+  const { db, collections } = createMemoryDb();
+  const summary = await seedDemoDatabase({
+    db,
+    auth: createFakeAuth(db),
+    mode: "apply",
+    adminEmail: "admin@demo.procare.test",
+    passwords: {
+      admin: "synthetic-admin-password",
+      operator: "synthetic-operator-password",
+      patient: "synthetic-patient-password",
+      doctor: "synthetic-doctor-password",
+    },
+    now: new Date("2026-12-22T00:00:00.000Z"),
+  });
+
+  assert.equal(summary.entities.facilities.created, 3);
+  const facilities = collections.get(FACILITY_COLLECTION)?.documents ?? [];
+  assert.equal(facilities.length, 3);
+  const byName = new Map(facilities.map((facility) => [String(facility.name), facility]));
+
+  const central = byName.get("ProCare Central Hospital");
+  const everwell = byName.get("Everwell Medical Centre");
+  const greenleaf = byName.get("Greenleaf Diagnostic & Specialist Centre");
+  assert.ok(central && everwell && greenleaf);
+  assert.equal(central.type, "hospital");
+  assert.equal(everwell.type, "clinic");
+  assert.equal(greenleaf.type, "diagnostic_center");
+  assert.equal(central.city, "Dhaka");
+  assert.match(String(central.address), /Dhanmondi/);
+  assert.match(String(everwell.address), /Gulshan/);
+  assert.match(String(greenleaf.address), /Uttara/);
+  for (const facility of facilities) {
+    assert.equal(facility.status, "active");
+    assert.match(String(facility.description), /Fictional demonstration/i);
+    assert.match(String(facility.description), /not a real healthcare facility/i);
+    assert.equal(facility.phone, undefined);
+    assert.equal(facility.email, undefined);
+    assert.equal(facility.website, undefined);
+  }
+
+  // Deterministic IDs ও demoSeedKey অপরিবর্তিত।
+  assert.equal(String(central._id), String(createDeterministicObjectId("s17:facility:01")));
+  assert.equal(central.demoSeedKey, "s17:facility:01");
+  assert.equal(String(greenleaf._id), String(createDeterministicObjectId("s17:facility:03")));
+
+  // Doctor clinic labels নতুন facility নামের সাথে মেলে।
+  const doctors = collections.get(DOCTOR_COLLECTION)?.documents ?? [];
+  const clinicNames = new Set(facilities.map((facility) => String(facility.name)));
+  for (const doctor of doctors) {
+    assert.ok(clinicNames.has(String(doctor.clinic)));
+  }
+});
+
+test("homepage configuration is idempotent and preserves manual customization", async () => {
+  const { db, collections } = createMemoryDb();
+  const input = {
+    db,
+    auth: createFakeAuth(db),
+    mode: "apply" as const,
+    adminEmail: "admin@demo.procare.test",
+    passwords: {
+      admin: "synthetic-admin-password",
+      operator: "synthetic-operator-password",
+      patient: "synthetic-patient-password",
+      doctor: "synthetic-doctor-password",
+    },
+    now: new Date("2026-12-22T00:00:00.000Z"),
+  };
+
+  const first = await seedDemoDatabase(input);
+  assert.equal(first.entities.homepageConfig.created, 1);
+  const second = await seedDemoDatabase(input);
+  assert.equal(second.entities.homepageConfig.existing, 1);
+  assert.equal(second.entities.homepageConfig.created, 0);
+  assert.equal(collections.get(HOMEPAGE_CONFIG_COLLECTION)?.documents.length, 1);
+
+  // Manually customized configuration (demoSeedKey নেই) overwrite হয় না।
+  const { db: manualDb } = createMemoryDb();
+  const manualMemory = createMemoryCollection();
+  manualMemory.documents.push({
+    _id: HOMEPAGE_CONFIG_ID,
+    heroDoctorIds: [],
+    featuredSpecialistIds: [],
+    featuredFacilityIds: [],
+    createdAt: new Date("2026-01-01T00:00:00.000Z"),
+    updatedAt: new Date("2026-01-01T00:00:00.000Z"),
+  });
+  const manualDbWithConfig = {
+    collection(name: string) {
+      if (name === HOMEPAGE_CONFIG_COLLECTION) return manualMemory.collection;
+      return manualDb.collection(name);
+    },
+  } as unknown as Db;
+
+  const manualSummary = await seedDemoDatabase({
+    ...input,
+    db: manualDbWithConfig,
+    auth: createFakeAuth(manualDbWithConfig),
+  });
+  assert.equal(manualSummary.entities.homepageConfig.unavailable, 1);
+  assert.equal(manualSummary.entities.homepageConfig.created, 0);
+  assert.equal(manualMemory.documents.length, 1);
+  assert.deepEqual(manualMemory.documents[0]?.heroDoctorIds, []);
 });

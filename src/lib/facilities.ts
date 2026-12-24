@@ -27,11 +27,13 @@ export function generateSlug(name: string): string {
 // Document type
 // ───────────────────────────────────────────────
 
+export type FacilityType = "hospital" | "clinic" | "diagnostic_center";
+
 export interface FacilityDocument extends Document {
   _id: ObjectId;
   name: string;
   slug: string;
-  type: "clinic" | "diagnostic_center";
+  type: FacilityType;
   description?: string;
   address: string;
   city: string;
@@ -39,6 +41,7 @@ export interface FacilityDocument extends Document {
   email?: string;
   website?: string;
   logoUrl?: string;
+  imageUrl?: string;
   departmentIds: ObjectId[];
   status: "active" | "suspended";
   createdBy: ObjectId;
@@ -58,7 +61,7 @@ export interface FacilityDocument extends Document {
 export const createFacilitySchema = z
   .object({
     name: z.string().trim().min(2).max(120),
-    type: z.enum(["clinic", "diagnostic_center"]),
+    type: z.enum(["hospital", "clinic", "diagnostic_center"]),
     description: z.string().trim().max(1000).optional(),
     address: z.string().trim().min(5).max(300),
     city: z.string().trim().min(2).max(80),
@@ -66,6 +69,7 @@ export const createFacilitySchema = z
     email: z.email().optional(),
     website: z.url().max(300).optional(),
     logoUrl: z.url().max(500).optional(),
+    imageUrl: z.url().max(500).optional(),
     // Client string[] পাঠায়; server ObjectId-এ রূপান্তর ও DB-এ validate করে।
     departmentIds: z
       .array(z.string().trim())
@@ -89,6 +93,7 @@ export const updateFacilitySchema = z
     phone: z.string().trim().max(30).optional(),
     email: z.email().optional(),
     website: z.url().max(300).optional(),
+    imageUrl: z.url().max(500).optional(),
     logoUrl: z.url().max(500).optional(),
     departmentIds: z
       .array(z.string().trim())
@@ -114,7 +119,7 @@ export const facilityListQuerySchema = z.object({
   page: z.coerce.number().int().min(1).default(1),
   limit: z.coerce.number().int().min(1).max(50).default(20),
   search: z.string().trim().max(100).optional(),
-  type: z.enum(["clinic", "diagnostic_center"]).optional(),
+  type: z.enum(["hospital", "clinic", "diagnostic_center"]).optional(),
   city: z.string().trim().max(80).optional(),
   status: z.enum(["active", "suspended"]).optional(),
 });
@@ -124,7 +129,7 @@ export const publicFacilityQuerySchema = z.object({
   page: z.coerce.number().int().min(1).default(1),
   limit: z.coerce.number().int().min(1).max(50).default(12),
   search: z.string().trim().max(100).optional(),
-  type: z.enum(["clinic", "diagnostic_center"]).optional(),
+  type: z.enum(["hospital", "clinic", "diagnostic_center"]).optional(),
   city: z.string().trim().max(80).optional(),
   department: z.string().trim().max(80).optional(),
   sort: z.enum(["name_asc", "newest"]).default("name_asc"),
@@ -156,6 +161,7 @@ export function serializeFacility(doc: FacilityDocument) {
     email: doc.email ?? null,
     website: doc.website ?? null,
     logoUrl: doc.logoUrl ?? null,
+    imageUrl: doc.imageUrl ?? null,
     departmentIds: doc.departmentIds.map(String),
     status: doc.status,
     createdBy: String(doc.createdBy),
@@ -178,6 +184,7 @@ export function serializePublicFacility(doc: FacilityDocument) {
     phone: doc.phone ?? null,
     email: doc.email ?? null,
     website: doc.website ?? null,
+    imageUrl: doc.imageUrl ?? null,
     logoUrl: doc.logoUrl ?? null,
     departmentIds: doc.departmentIds.map(String),
     status: doc.status,
