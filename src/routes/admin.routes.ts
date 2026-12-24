@@ -81,6 +81,13 @@ import {
   supportTicketStatusSchema,
   type SupportTicketDocument,
 } from "../lib/support-tickets.js";
+import {
+  getHomepageConfig,
+  homepageConfigUpdateSchema,
+  serializeHomepageConfig,
+  updateHomepageConfig,
+  validateHomepageSelections,
+} from "../lib/homepage.js";
 import { requireAuth } from "../middleware/auth.middleware.js";
 import { requireRole } from "../middleware/role.middleware.js";
 
@@ -595,6 +602,57 @@ router.patch("/doctor-applications/:id/review", async (request, response, next) 
 
     response.json({ success: true, verificationStatus: nextStatus, verifiedBadge: parsed.data.action === "approve" });
   } catch (error) { next(error); }
+});
+
+// ─────────────────────────────────────────────────────────────
+// Homepage Configuration Endpoints
+// ─────────────────────────────────────────────────────────────
+
+// GET /api/admin/homepage — curated homepage configuration।
+router.get("/homepage", async (_request, response, next) => {
+  try {
+    const { db } = await getMongoConnection();
+    const config = await getHomepageConfig(db);
+    response
+      .set("Cache-Control", "private, no-store")
+      .json({ success: true, data: serializeHomepageConfig(config) });
+  } catch (error) {
+    next(error);
+  }
+});
+
+// PATCH /api/admin/homepage — partial atomic update; শুধু eligible doctor/facility গ্রহণ করে।
+router.patch("/homepage", async (request, response, next) => {
+  try {
+    const parsed = homepageConfigUpdateSchema.safeParse(request.body);
+    if (!parsed.success) {
+      response.status(400).json({ success: false, message: "Invalid homepage configuration payload." });
+      return;
+    }
+
+    const adminId = request.authUser?.id;
+    if (!adminId || !ObjectId.isValid(adminId)) {
+      response.status(401).json({ success: false, message: "Authentication required." });
+      return;
+    }
+
+    const { db } = await getMongoConnection();
+    const validation = await validateHomepageSelections(db, parsed.data);
+    if (!validation.valid) {
+      response.status(400).json({
+        success: false,
+        message: "Selected doctors or facilities are missing or not publicly eligible.",
+        invalidDoctorIds: validation.invalidDoctorIds,
+        invalidFacilityIds: validation.invalidFacilityIds,
+      });
+      return;
+    }
+
+    const updated = await updateHomepageConfig(db, parsed.data, new ObjectId(adminId));
+    response.json({ success: true, data: serializeHomepageConfig(updated) });
+  } catch (error) {
+    next(error);
+  }
 });
 
 // ─────────────────────────────────────────────────────────────
