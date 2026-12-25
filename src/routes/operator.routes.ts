@@ -1,5 +1,6 @@
 import { Router } from "express";
 import { ObjectId } from "mongodb";
+import { z } from "zod";
 
 import { getMongoConnection } from "../config/database.js";
 import {
@@ -32,6 +33,109 @@ import {
 } from "../lib/analytics.js";
 import { APPOINTMENT_COLLECTION, ensureAppointmentIndexes } from "../lib/appointments.js";
 import { ensurePaymentIndexes, PAYMENT_COLLECTION, PAYMENT_CURRENCY } from "../lib/payments.js";
+
+/** Operator appointment list query — pagination, status, date ও search filter। */
+const operatorAppointmentQuerySchema = z
+  .object({
+    page: z.coerce.number().int().min(1).default(1),
+    limit: z.coerce.number().int().min(1).max(50).default(20),
+    status: z.enum(["pending", "confirmed", "in_progress", "completed", "cancelled"]).optional(),
+    localDate: z.string().trim().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+    from: z.string().trim().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+    to: z.string().trim().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+    search: z.string().trim().max(100).optional(),
+  })
+  .refine((data) => !data.from || !data.to || data.from <= data.to, {
+    message: "from date cannot be after to date.",
+    path: ["from"],
+  });
+
+/**
+ * Operator-visible appointment projection — শুধু operational field।
+ * Clinical notes, prescriptions, tokens বা unrelated patient data কখনোই নয়।
+ */
+const operatorAppointmentProjection = {
+  bookingReference: 1,
+  patientId: 1,
+  doctorId: 1,
+  doctorUserId: 1,
+  slotId: 1,
+  facilityId: 1,
+  localDate: 1,
+  start: 1,
+  end: 1,
+  startAt: 1,
+  endAt: 1,
+  doctorName: 1,
+  clinic: 1,
+  fee: 1,
+  mode: 1,
+  status: 1,
+  attendance: 1,
+  reason: 1,
+  holdExpiresAt: 1,
+  cancelledAt: 1,
+  cancellationReason: 1,
+  rescheduleCount: 1,
+  createdAt: 1,
+  updatedAt: 1,
+} as const;
+
+function serializeOperatorAppointment(
+  doc: Record<string, unknown>,
+  paymentStatus: string | null,
+) {
+  return {
+    id: String(doc._id),
+    bookingReference: doc.bookingReference,
+    patientId: String(doc.patientId),
+    doctorId: String(doc.doctorId),
+    doctorUserId: String(doc.doctorUserId),
+    slotId: doc.slotId,
+    facilityId: doc.facilityId ? String(doc.facilityId) : null,
+    localDate: doc.localDate,
+    start: doc.start,
+    end: doc.end,
+    startAt: doc.startAt,
+    endAt: doc.endAt,
+    doctorName: doc.doctorName,
+    clinic: doc.clinic,
+    fee: doc.fee,
+    mode: doc.mode,
+    status: doc.status,
+    attendance: doc.attendance ?? null,
+    reason: doc.reason ?? null,
+    holdExpiresAt: doc.holdExpiresAt ?? null,
+    cancelledAt: doc.cancelledAt ?? null,
+    cancellationReason: doc.cancellationReason ?? null,
+    rescheduleCount: doc.rescheduleCount ?? 0,
+    paymentStatus,
+    createdAt: doc.createdAt,
+    updatedAt: doc.updatedAt,
+  };
+}
+
+/** Appointment-গুলোর verified payment status map (শুধু paymentStatus)। */
+async function loadPaymentStatusMap(
+  db: Awaited<ReturnType<typeof getMongoConnection>>["db"],
+  appointmentIds: ObjectId[],
+): Promise<Map<string, string>> {
+  const map = new Map<string, string>();
+  if (appointmentIds.length === 0) return map;
+  const payments = await db
+    .collection(PAYMENT_COLLECTION)
+    .find({ appointmentId: { $in: appointmentIds } })
+    .project({ appointmentId: 1, paymentStatus: 1 })
+    .toArray();
+  for (const payment of payments) {
+    const key = String(payment.appointmentId);
+    const status = typeof payment.paymentStatus === "string" ? payment.paymentStatus : null;
+    if (!status) continue;
+    // paid থাকলে সেটাই authoritative; নাহলে সর্বশেষ record।
+    if (!map.has(key) || status === "paid") map.set(key, status);
+  }
+  return map;
+}
 import { requireAuth } from "../middleware/auth.middleware.js";
 import { requireRole } from "../middleware/role.middleware.js";
 
@@ -349,6 +453,153 @@ router.get(
           total,
           page,
           limit,
+        });
+    } catch (error) {
+      next(error);
+    }
+  },
+);
+
+// ───────────────────────────────────────────────
+// GET /api/operator/facilities/:facilityId/appointments
+// Facility-scoped read-only appointment list — active operator membership যাচাই।
+// ───────────────────────────────────────────────
+router.get("/facilities/:facilityId/appointments", async (request, response, next) => {
+  try {
+    const facilityIdParam = request.params.facilityId;
+    if (!ObjectId.isValid(facilityIdParam)) {
+      response.status(400).json({ success: false, message: "Invalid facility ID." });
+      return;
+    }
+
+    const parsed = operatorAppointmentQuerySchema.safeParse(request.query);
+    if (!parsed.success) {
+      response.status(400).json({ success: false, message: "Invalid appointment query." });
+      return;
+    }
+
+    const userId = new ObjectId(request.authUser!.id);
+    const facilityId = new ObjectId(facilityIdParam);
+    const { db } = await getMongoConnection();
+    await Promise.all([
+      ensureMembershipIndexes(db),
+      ensureFacilityIndexes(db),
+      ensureAppointmentIndexes(db),
+      ensurePaymentIndexes(db),
+    ]);
+
+    // Facility-scoped access যাচাই — অনুমতি না থাকলে 403।
+    const access = await checkFacilityScopedAccess(db, userId, facilityId, "operator");
+    if (!access.allowed) {
+      response.status(403).json({ success: false, message: access.reason });
+      return;
+    }
+
+    const { page, limit, status, localDate, from, to, search } = parsed.data;
+    const filter: Record<string, unknown> = { facilityId };
+    if (status) filter.status = status;
+    if (localDate) {
+      filter.localDate = localDate;
+    } else if (from || to) {
+      const range: Record<string, string> = {};
+      if (from) range.$gte = from;
+      if (to) range.$lte = to;
+      filter.localDate = range;
+    }
+    if (search) {
+      const escaped = search.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      filter.$or = [
+        { bookingReference: { $regex: escaped, $options: "i" } },
+        { doctorName: { $regex: escaped, $options: "i" } },
+        { clinic: { $regex: escaped, $options: "i" } },
+      ];
+    }
+
+    const appointments = db.collection(APPOINTMENT_COLLECTION);
+    const [items, total] = await Promise.all([
+      appointments
+        .find(filter, { projection: operatorAppointmentProjection })
+        .sort({ startAt: 1, _id: 1 })
+        .skip((page - 1) * limit)
+        .limit(limit)
+        .toArray(),
+      appointments.countDocuments(filter),
+    ]);
+
+    const paymentMap = await loadPaymentStatusMap(
+      db,
+      items.map((item) => item._id as ObjectId),
+    );
+
+    response
+      .set("Cache-Control", "private, no-store")
+      .json({
+        success: true,
+        data: items.map((item) =>
+          serializeOperatorAppointment(item, paymentMap.get(String(item._id)) ?? null),
+        ),
+        total,
+        page,
+        limit,
+      });
+  } catch (error) {
+    next(error);
+  }
+});
+
+// ───────────────────────────────────────────────
+// GET /api/operator/facilities/:facilityId/appointments/:appointmentId
+// Facility-scoped read-only appointment detail — cross-facility IDOR প্রতিরোধ।
+// ───────────────────────────────────────────────
+router.get(
+  "/facilities/:facilityId/appointments/:appointmentId",
+  async (request, response, next) => {
+    try {
+      const facilityIdParam = request.params.facilityId;
+      const appointmentIdParam = request.params.appointmentId;
+      if (!ObjectId.isValid(facilityIdParam) || !ObjectId.isValid(appointmentIdParam)) {
+        response.status(400).json({ success: false, message: "Invalid identifier." });
+        return;
+      }
+
+      const userId = new ObjectId(request.authUser!.id);
+      const facilityId = new ObjectId(facilityIdParam);
+      const appointmentId = new ObjectId(appointmentIdParam);
+      const { db } = await getMongoConnection();
+      await Promise.all([
+        ensureMembershipIndexes(db),
+        ensureFacilityIndexes(db),
+        ensureAppointmentIndexes(db),
+        ensurePaymentIndexes(db),
+      ]);
+
+      const access = await checkFacilityScopedAccess(db, userId, facilityId, "operator");
+      if (!access.allowed) {
+        response.status(403).json({ success: false, message: access.reason });
+        return;
+      }
+
+      // Appointment অবশ্যই authorized facility-র হতে হবে — নাহলে 404 (IDOR প্রতিরোধ)।
+      const appointment = await db
+        .collection(APPOINTMENT_COLLECTION)
+        .findOne(
+          { _id: appointmentId, facilityId },
+          { projection: operatorAppointmentProjection },
+        );
+      if (!appointment) {
+        response.status(404).json({ success: false, message: "Appointment not found." });
+        return;
+      }
+
+      const paymentMap = await loadPaymentStatusMap(db, [appointmentId]);
+      response
+        .set("Cache-Control", "private, no-store")
+        .json({
+          success: true,
+          data: serializeOperatorAppointment(
+            appointment,
+            paymentMap.get(String(appointmentId)) ?? null,
+          ),
         });
     } catch (error) {
       next(error);
