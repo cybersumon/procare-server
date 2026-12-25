@@ -19,20 +19,56 @@ export const consultationSharingSchema = z
   })
   .strict();
 
+export const PRESCRIPTION_STATUSES = ["draft", "finalized"] as const;
+export type PrescriptionStatus = (typeof PRESCRIPTION_STATUSES)[number];
+
+/** Follow-up date — YYYY-MM-DD; appointment-এর তারিখের আগে হতে পারবে না (route-এ যাচাই)। */
+export const followUpDateSchema = z
+  .string()
+  .trim()
+  .regex(/^\d{4}-\d{2}-\d{2}$/, "Follow-up date must be YYYY-MM-DD.")
+  .refine((value) => !Number.isNaN(Date.parse(`${value}T00:00:00.000Z`)), "Invalid follow-up date.");
+
+/**
+ * Structured prescription item। পুরোনো `{ name, instructions }` record-এর সাথে
+ * backward compatible — নতুন field গুলো optional।
+ */
+export const prescriptionItemSchema = z
+  .object({
+    name: z.string().trim().min(1).max(200),
+    strength: z.string().trim().max(100).optional(),
+    dosage: z.string().trim().max(100).optional(),
+    frequency: z.string().trim().max(100).optional(),
+    duration: z.string().trim().max(100).optional(),
+    route: z.string().trim().max(100).optional(),
+    instructions: z.string().trim().max(1_000).optional(),
+  })
+  .strict();
+
 export const consultationInputSchema = z
   .object({
     symptoms: z.array(z.string().trim().min(1).max(500)).max(30),
     notes: z.string().trim().min(1).max(10_000),
-    prescriptions: z
-      .array(
-        z
-          .object({
-            name: z.string().trim().min(1).max(200),
-            instructions: z.string().trim().min(1).max(1_000),
-          })
-          .strict(),
-      )
-      .max(30),
+    /** Doctor-only private notes — patient-facing API-তে কখনো যায় না। */
+    privateNotes: z.string().trim().max(10_000).optional(),
+    diagnosis: z.string().trim().max(2_000).optional(),
+    clinicalAdvice: z.string().trim().max(5_000).optional(),
+    followUpDate: followUpDateSchema.optional(),
+    prescriptions: z.array(prescriptionItemSchema).max(30),
+  })
+  .strict();
+
+/** Finalized prescription সংশোধনের amendment — কারণ ও নতুন content একসাথে। */
+export const consultationAmendmentSchema = z
+  .object({
+    reason: z.string().trim().min(3).max(500),
+    symptoms: z.array(z.string().trim().min(1).max(500)).max(30),
+    notes: z.string().trim().min(1).max(10_000),
+    privateNotes: z.string().trim().max(10_000).optional(),
+    diagnosis: z.string().trim().max(2_000).optional(),
+    clinicalAdvice: z.string().trim().max(5_000).optional(),
+    followUpDate: followUpDateSchema.optional(),
+    prescriptions: z.array(prescriptionItemSchema).max(30),
   })
   .strict();
 
@@ -167,6 +203,60 @@ export function canWriteConsultation(
   appointment: { doctorUserId: unknown },
 ): boolean {
   return canAccessAssignedConsultation(actor, appointment);
+}
+
+/**
+ * Legacy record-এ prescriptionStatus না থাকলে: completed appointment → finalized,
+ * নাহলে draft। নতুন record-এ explicit field থাকে।
+ */
+export function resolvePrescriptionStatus(
+  consultation: { prescriptionStatus?: unknown } | null | undefined,
+  appointment: { status?: unknown },
+): PrescriptionStatus {
+  if (consultation?.prescriptionStatus === "finalized") return "finalized";
+  if (consultation?.prescriptionStatus === "draft") return "draft";
+  return appointment?.status === "completed" ? "finalized" : "draft";
+}
+
+/** শুধু assigned treating doctor, in-progress visit ও draft prescription finalize করতে পারে। */
+export function canFinalizeConsultation(
+  actor: { id: string; role: UserRole },
+  appointment: { doctorUserId: unknown; status: unknown },
+  consultation: { prescriptionStatus?: unknown } | null | undefined,
+): boolean {
+  return (
+    actor.role === "doctor" &&
+    canAccessAssignedConsultation(actor, appointment) &&
+    appointment.status === "in_progress" &&
+    Boolean(consultation) &&
+    resolvePrescriptionStatus(consultation, appointment) === "draft"
+  );
+}
+
+/** Finalized prescription সংশোধন (amendment) — শুধু assigned treating doctor। */
+export function canAmendConsultation(
+  actor: { id: string; role: UserRole },
+  appointment: { doctorUserId: unknown; status: unknown },
+  consultation: { prescriptionStatus?: unknown } | null | undefined,
+): boolean {
+  return (
+    actor.role === "doctor" &&
+    canAccessAssignedConsultation(actor, appointment) &&
+    (appointment.status === "in_progress" || appointment.status === "completed") &&
+    Boolean(consultation) &&
+    resolvePrescriptionStatus(consultation, appointment) === "finalized"
+  );
+}
+
+/** Follow-up date consultation-এর তারিখের আগে হতে পারবে না। */
+export function isFollowUpDateValid(
+  followUpDate: string | undefined,
+  consultationDate: string | undefined,
+): boolean {
+  if (!followUpDate) return true;
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(followUpDate)) return false;
+  if (!consultationDate) return true;
+  return followUpDate >= consultationDate;
 }
 
 let consultationIndexesPromise: Promise<void> | undefined;

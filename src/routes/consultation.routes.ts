@@ -14,6 +14,8 @@ import {
 import { DailyProviderError } from "../lib/daily.js";
 import { normalizePatientMedicalProfile } from "../lib/patient-medical-profile.js";
 import {
+  canAmendConsultation,
+  canFinalizeConsultation,
   canJoinOnlineConsultationMeeting,
   canAccessAssignedConsultation,
   canReadConsultation,
@@ -24,6 +26,7 @@ import {
   canWriteConsultation,
   CONSULTATION_COLLECTION,
   CONSULTATION_SHARE_COLLECTION,
+  consultationAmendmentSchema,
   consultationSharingSchema,
   consultationHistoryQuerySchema,
   consultationInputSchema,
@@ -31,7 +34,10 @@ import {
   ensureConsultationShareIndexes,
   isActiveConsultationShareStatus,
   isConsultationStatusAvailable,
+  isFollowUpDateValid,
+  resolvePrescriptionStatus,
 } from "../lib/consultations.js";
+import { DOCTOR_COLLECTION } from "../lib/doctor-verification.js";
 import {
   persistNotificationsSafely,
   prescriptionAvailableEvent,
@@ -66,16 +72,63 @@ interface ConsultationShareDocument extends Document {
   shareMedicalProfile?: boolean;
 }
 
+interface ConsultationAmendment {
+  id: string;
+  reason: string;
+  amendedBy: ObjectId;
+  amendedAt: Date;
+  previous: {
+    symptoms: string[];
+    notes: string;
+    diagnosis: string | null;
+    clinicalAdvice: string | null;
+    followUpDate: string | null;
+    prescriptions: Array<Record<string, unknown>>;
+    finalizedAt: Date | null;
+  };
+}
+
+interface ConsultationDocument {
+  _id?: ObjectId;
+  appointmentId: ObjectId;
+  patientId: ObjectId;
+  doctorUserId: ObjectId;
+  symptoms: string[];
+  notes: string;
+  diagnosis?: string;
+  clinicalAdvice?: string;
+  followUpDate?: string;
+  prescriptions: Array<Record<string, unknown>>;
+  prescriptionStatus?: "draft" | "finalized";
+  finalizedAt?: Date;
+  finalizedBy?: ObjectId;
+  amendments?: ConsultationAmendment[];
+  createdAt?: Date;
+  updatedAt?: Date;
+}
+
 function serializeConsultation(doc: Record<string, unknown>) {
   return {
     id: String(doc._id),
     appointmentId: String(doc.appointmentId),
     symptoms: doc.symptoms,
     notes: doc.notes,
+    diagnosis: doc.diagnosis ?? null,
+    clinicalAdvice: doc.clinicalAdvice ?? null,
+    followUpDate: doc.followUpDate ?? null,
     prescriptions: doc.prescriptions,
+    prescriptionStatus: doc.prescriptionStatus ?? "draft",
+    finalizedAt: doc.finalizedAt ?? null,
+    amendments: Array.isArray(doc.amendments) ? doc.amendments : [],
     createdAt: doc.createdAt,
     updatedAt: doc.updatedAt,
   };
+}
+
+/** Prescription reference — appointment booking reference থেকে deterministic। */
+function prescriptionReference(bookingReference: unknown, appointmentId: string): string {
+  if (typeof bookingReference === "string" && bookingReference) return `RX-${bookingReference}`;
+  return `RX-${appointmentId.slice(-8).toUpperCase()}`;
 }
 
 function handleMeetingError(error: unknown, response: Response, next: NextFunction): void {
@@ -153,7 +206,13 @@ function getHistoryPipelineForConsultations(
               mode: "$appointment.mode",
               symptoms: 1,
               notes: 1,
+              diagnosis: 1,
+              clinicalAdvice: 1,
+              followUpDate: 1,
               prescriptions: 1,
+              prescriptionStatus: 1,
+              finalizedAt: 1,
+              // privateNotes ইচ্ছাকৃতভাবে বাদ — doctor-only।
             },
           },
         ],
@@ -756,6 +815,32 @@ router.put(
         return;
       }
 
+      // Finalized prescription silently overwrite করা যাবে না — amendment endpoint ব্যবহার করতে হবে।
+      const existingConsultation = await db
+        .collection<ConsultationDocument>(CONSULTATION_COLLECTION)
+        .findOne({ appointmentId: appointmentObjectId }, { projection: { prescriptionStatus: 1 } });
+      if (
+        existingConsultation &&
+        resolvePrescriptionStatus(existingConsultation, existingAppointment) === "finalized"
+      ) {
+        response.status(409).json({
+          success: false,
+          message: "Finalized prescriptions cannot be edited. Use amendment to record a correction.",
+        });
+        return;
+      }
+
+      // Follow-up date appointment-এর তারিখের আগে হতে পারবে না।
+      const appointmentDate =
+        typeof existingAppointment.localDate === "string" ? existingAppointment.localDate : undefined;
+      if (!isFollowUpDateValid(parsed.data.followUpDate, appointmentDate)) {
+        response.status(400).json({
+          success: false,
+          message: "Follow-up date cannot be before the consultation date.",
+        });
+        return;
+      }
+
       const session = client.startSession();
       let savedConsultation: Record<string, unknown> | null = null;
       let statusConflict = false;
@@ -789,9 +874,10 @@ router.put(
                 doctorUserId,
                 startAt: currentAppointment.startAt,
                 ...parsed.data,
+                prescriptionStatus: "draft",
                 updatedAt: now,
               },
-              $setOnInsert: { createdAt: now },
+              $setOnInsert: { createdAt: now, amendments: [] },
             },
             { upsert: true, returnDocument: "after", session },
           );
@@ -829,5 +915,282 @@ router.put(
     }
   },
 );
+
+// ─────────────────────────────────────────────────────────────
+// Prescription finalization — শুধু assigned treating doctor, in-progress visit।
+// Finalized হলে prescription immutable; সংশোধন amendment হিসেবে history রাখে।
+// ─────────────────────────────────────────────────────────────
+router.post(
+  "/appointments/:appointmentId/finalize",
+  requireRole("doctor"),
+  async (request, response, next) => {
+    try {
+      const appointmentId = request.params.appointmentId;
+      const actor = request.authUser;
+      if (
+        typeof appointmentId !== "string" ||
+        !ObjectId.isValid(appointmentId) ||
+        !actor ||
+        !ObjectId.isValid(actor.id)
+      ) {
+        response.status(400).json({ success: false, message: "Invalid finalize request." });
+        return;
+      }
+
+      const appointmentObjectId = new ObjectId(appointmentId);
+      const { db } = await getMongoConnection();
+      await ensureConsultationIndexes(db);
+
+      const appointment = await db
+        .collection<AppointmentForConsultation>(APPOINTMENT_COLLECTION)
+        .findOne({ _id: appointmentObjectId });
+      if (!appointment) {
+        response.status(404).json({ success: false, message: "Appointment not found." });
+        return;
+      }
+      if (!canAccessAssignedConsultation(actor, appointment)) {
+        response.status(403).json({ success: false, message: "Only the assigned doctor can finalize this prescription." });
+        return;
+      }
+
+      const consultation = await db
+        .collection<ConsultationDocument>(CONSULTATION_COLLECTION)
+        .findOne({ appointmentId: appointmentObjectId });
+      if (!consultation) {
+        response.status(404).json({ success: false, message: "Consultation not found." });
+        return;
+      }
+      if (!canFinalizeConsultation(actor, appointment, consultation)) {
+        response.status(409).json({
+          success: false,
+          message: "Only a draft prescription on an in-progress visit can be finalized.",
+        });
+        return;
+      }
+
+      const now = new Date();
+      const updated = await db.collection(CONSULTATION_COLLECTION).findOneAndUpdate(
+        { _id: consultation._id, prescriptionStatus: { $ne: "finalized" } },
+        {
+          $set: {
+            prescriptionStatus: "finalized",
+            finalizedAt: now,
+            finalizedBy: new ObjectId(actor.id),
+            updatedAt: now,
+          },
+        },
+        { returnDocument: "after" },
+      );
+      if (!updated) {
+        response.status(409).json({ success: false, message: "Prescription was already finalized." });
+        return;
+      }
+
+      response.json({ success: true, data: serializeConsultation(updated) });
+    } catch (error) {
+      next(error);
+    }
+  },
+);
+
+// ─────────────────────────────────────────────────────────────
+// Prescription amendment — finalized prescription সংশোধন, পুরোনো version history-তে থাকে।
+// ─────────────────────────────────────────────────────────────
+router.post(
+  "/appointments/:appointmentId/amendments",
+  requireRole("doctor"),
+  async (request, response, next) => {
+    try {
+      const appointmentId = request.params.appointmentId;
+      const parsed = consultationAmendmentSchema.safeParse(request.body);
+      const actor = request.authUser;
+      if (
+        typeof appointmentId !== "string" ||
+        !ObjectId.isValid(appointmentId) ||
+        !parsed.success ||
+        !actor ||
+        !ObjectId.isValid(actor.id)
+      ) {
+        response.status(400).json({ success: false, message: "Invalid amendment request." });
+        return;
+      }
+
+      const appointmentObjectId = new ObjectId(appointmentId);
+      const { db } = await getMongoConnection();
+      await ensureConsultationIndexes(db);
+
+      const appointment = await db
+        .collection<AppointmentForConsultation>(APPOINTMENT_COLLECTION)
+        .findOne({ _id: appointmentObjectId });
+      if (!appointment) {
+        response.status(404).json({ success: false, message: "Appointment not found." });
+        return;
+      }
+      if (!canAccessAssignedConsultation(actor, appointment)) {
+        response.status(403).json({ success: false, message: "Only the assigned doctor can amend this prescription." });
+        return;
+      }
+
+      const consultation = await db
+        .collection<ConsultationDocument>(CONSULTATION_COLLECTION)
+        .findOne({ appointmentId: appointmentObjectId });
+      if (!consultation) {
+        response.status(404).json({ success: false, message: "Consultation not found." });
+        return;
+      }
+      if (!canAmendConsultation(actor, appointment, consultation)) {
+        response.status(409).json({
+          success: false,
+          message: "Only a finalized prescription can be amended.",
+        });
+        return;
+      }
+
+      const appointmentDate =
+        typeof appointment.localDate === "string" ? appointment.localDate : undefined;
+      if (!isFollowUpDateValid(parsed.data.followUpDate, appointmentDate)) {
+        response.status(400).json({
+          success: false,
+          message: "Follow-up date cannot be before the consultation date.",
+        });
+        return;
+      }
+
+      const now = new Date();
+      const { reason, ...nextContent } = parsed.data;
+      const previousVersion = {
+        symptoms: consultation.symptoms,
+        notes: consultation.notes,
+        diagnosis: consultation.diagnosis ?? null,
+        clinicalAdvice: consultation.clinicalAdvice ?? null,
+        followUpDate: consultation.followUpDate ?? null,
+        prescriptions: consultation.prescriptions,
+        finalizedAt: consultation.finalizedAt ?? null,
+      };
+
+      const updated = await db.collection<ConsultationDocument>(CONSULTATION_COLLECTION).findOneAndUpdate(
+        { _id: consultation._id, prescriptionStatus: "finalized" },
+        {
+          $set: { ...nextContent, updatedAt: now },
+          $push: {
+            amendments: {
+              id: new ObjectId().toHexString(),
+              reason,
+              amendedBy: new ObjectId(actor.id),
+              amendedAt: now,
+              previous: previousVersion,
+            },
+          },
+        },
+        { returnDocument: "after" },
+      );
+      if (!updated) {
+        response.status(409).json({ success: false, message: "Prescription is not finalized." });
+        return;
+      }
+
+      response.json({ success: true, data: serializeConsultation(updated) });
+    } catch (error) {
+      next(error);
+    }
+  },
+);
+
+// ─────────────────────────────────────────────────────────────
+// Prescription print data — patient (own) বা assigned doctor (completed/in-progress)।
+// শুধু patient-visible field; private notes বা audit field নেই।
+// ─────────────────────────────────────────────────────────────
+router.get("/appointments/:appointmentId/prescription", async (request, response, next) => {
+  try {
+    const appointmentId = request.params.appointmentId;
+    if (typeof appointmentId !== "string" || !ObjectId.isValid(appointmentId)) {
+      response.status(400).json({ success: false, message: "Invalid appointment ID." });
+      return;
+    }
+
+    const actor = request.authUser;
+    if (!actor || !ObjectId.isValid(actor.id)) {
+      response.status(401).json({ success: false, message: "Authentication required." });
+      return;
+    }
+
+    const { db } = await getMongoConnection();
+    await ensureConsultationIndexes(db);
+
+    const appointment = await db
+      .collection<AppointmentForConsultation>(APPOINTMENT_COLLECTION)
+      .findOne({ _id: new ObjectId(appointmentId) });
+    if (!appointment) {
+      response.status(404).json({ success: false, message: "Appointment not found." });
+      return;
+    }
+
+    const isPatient = actor.role === "user" && appointment.patientId instanceof ObjectId && appointment.patientId.equals(new ObjectId(actor.id));
+    const isAssignedDoctor = actor.role === "doctor" && canAccessAssignedConsultation(actor, appointment);
+    if (!isPatient && !isAssignedDoctor) {
+      response.status(403).json({ success: false, message: "Access denied." });
+      return;
+    }
+    if (!isConsultationStatusAvailable(appointment.status)) {
+      response.status(409).json({ success: false, message: "Prescription is unavailable for this appointment status." });
+      return;
+    }
+
+    const consultation = await db
+      .collection<ConsultationDocument>(CONSULTATION_COLLECTION)
+      .findOne({ appointmentId: new ObjectId(appointmentId), patientId: appointment.patientId });
+    if (!consultation) {
+      response.status(404).json({ success: false, message: "Prescription not found." });
+      return;
+    }
+
+    const status = resolvePrescriptionStatus(consultation, appointment);
+    if (status !== "finalized") {
+      response.status(409).json({ success: false, message: "Prescription is not finalized yet." });
+      return;
+    }
+
+    // Doctor professional details — real persisted profile only (fabricated নয়)।
+    const doctorProfile = await db
+      .collection(DOCTOR_COLLECTION)
+      .findOne(
+        { userId: appointment.doctorUserId },
+        { projection: { name: 1, specialty: 1, qualifications: 1, registrationNumber: 1, clinic: 1, city: 1 } },
+      );
+    const patient = await db
+      .collection("user")
+      .findOne({ _id: appointment.patientId }, { projection: { name: 1 } });
+
+    response.json({
+      success: true,
+      data: {
+        reference: prescriptionReference(appointment.bookingReference, appointmentId),
+        appointmentId,
+        bookingReference: appointment.bookingReference ?? null,
+        consultationDate: appointment.startAt ?? null,
+        mode: appointment.mode ?? null,
+        facility: appointment.clinic ?? null,
+        patientName: typeof patient?.name === "string" ? patient.name : "Patient",
+        doctor: {
+          name: typeof doctorProfile?.name === "string" ? doctorProfile.name : appointment.doctorName ?? "Doctor",
+          specialty: typeof doctorProfile?.specialty === "string" ? doctorProfile.specialty : null,
+          qualifications: typeof doctorProfile?.qualifications === "string" ? doctorProfile.qualifications : null,
+          registrationNumber:
+            typeof doctorProfile?.registrationNumber === "string" ? doctorProfile.registrationNumber : null,
+          clinic: typeof doctorProfile?.clinic === "string" ? doctorProfile.clinic : appointment.clinic ?? null,
+          city: typeof doctorProfile?.city === "string" ? doctorProfile.city : null,
+        },
+        diagnosis: consultation.diagnosis ?? null,
+        clinicalAdvice: consultation.clinicalAdvice ?? null,
+        followUpDate: consultation.followUpDate ?? null,
+        prescriptions: Array.isArray(consultation.prescriptions) ? consultation.prescriptions : [],
+        finalizedAt: consultation.finalizedAt ?? null,
+        prescriptionStatus: status,
+      },
+    });
+  } catch (error) {
+    next(error);
+  }
+});
 
 export default router;
