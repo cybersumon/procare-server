@@ -26,6 +26,12 @@ import {
   persistNotificationsSafely,
 } from "../lib/notifications.js";
 import { canDownloadReceipt, createReceiptPdf } from "../lib/receipts.js";
+import {
+  calculateCommissionSnapshot,
+  ensureCommissionIndexes,
+  resolveCommissionConfig,
+} from "../lib/commission.js";
+import { toMinor } from "../lib/money.js";
 import { ensureScheduleIndexes, SCHEDULE_COLLECTION } from "../lib/slots.js";
 import { requireAuth } from "../middleware/auth.middleware.js";
 import { requireRole } from "../middleware/role.middleware.js";
@@ -137,7 +143,12 @@ async function notifyVerifiedPaymentSafely(
 // Success callback এবং IPN একই idempotent server-side validation ব্যবহার করে।
 async function processValidatedSuccess(tranId: string, valId: string) {
   const { client, db } = await getMongoConnection();
-  await Promise.all([ensurePaymentIndexes(db), ensureScheduleIndexes(db)]);
+  await Promise.all([
+    ensurePaymentIndexes(db),
+    ensureScheduleIndexes(db),
+    // Transaction শুরুর আগেই commission index তৈরি।
+    ensureCommissionIndexes(db),
+  ]);
 
   const payments = db.collection(PAYMENT_COLLECTION);
   const appointments = db.collection(APPOINTMENT_COLLECTION);
@@ -261,6 +272,14 @@ async function processValidatedSuccess(tranId: string, valId: string) {
         throw new Error("Late or expired hold payment");
       }
 
+      // Commission snapshot একবারই হিসাব হয় — পরে config বদলালেও এই transaction অপরিবর্তিত থাকে।
+      const commissionConfig = await resolveCommissionConfig(db, now);
+      const commissionSnapshot = calculateCommissionSnapshot(
+        toMinor(Number(freshPayment.amount)),
+        commissionConfig,
+        now,
+      );
+
       await payments.updateOne(
         { _id: freshPayment._id, paymentStatus: { $ne: "paid" } },
         {
@@ -271,6 +290,7 @@ async function processValidatedSuccess(tranId: string, valId: string) {
             reconciliationRequired: false,
             reconciliationNote: null,
             validatedAt: now,
+            commission: commissionSnapshot,
             updatedAt: now,
           },
         },
