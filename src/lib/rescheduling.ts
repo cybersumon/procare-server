@@ -17,6 +17,10 @@ import {
   PAYMENT_CURRENCY,
 } from "./payments.js";
 import { ensureScheduleIndexes, SCHEDULE_COLLECTION } from "./slots.js";
+import {
+  ensureScheduleExceptionIndexes,
+  findBlockingException,
+} from "./schedule-exceptions.js";
 
 export type RescheduleFailure =
   | "not_found"
@@ -170,6 +174,8 @@ export async function rescheduleAppointment(
     ensureScheduleIndexes(db),
     ensurePaymentIndexes(db),
     ensureConsultationMeetingIndexes(db),
+    // Transaction শুরুর আগেই exception index তৈরি — transaction-এর ভিতরে index তৈরি নিষিদ্ধ।
+    ensureScheduleExceptionIndexes(db),
   ]);
 
   const session = client.startSession();
@@ -304,6 +310,17 @@ export async function rescheduleAppointment(
           typeof destinationSlot.end !== "string" ||
           typeof destinationSchedule.localDate !== "string"
         ) {
+          abortReschedule("invalid_slot");
+        }
+
+        // Doctor-এর leave/custom-hour exception থাকলে সেই সময়ে reschedule নেওয়া যাবে না।
+        const blockingException = await findBlockingException(
+          db,
+          appointment.doctorId as ObjectId,
+          destinationSchedule.localDate,
+          { start: destinationSlot.start, end: destinationSlot.end },
+        );
+        if (blockingException) {
           abortReschedule("invalid_slot");
         }
 

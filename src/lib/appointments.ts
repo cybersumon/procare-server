@@ -22,6 +22,8 @@ export const createAppointmentSchema = z
     reason: z.string().trim().min(3).max(500),
     // Optional facility context — দিলে slot-এর facilityId-এর সাথে মিলতে হবে।
     facilityId: z.string().trim().refine(ObjectId.isValid, "Invalid facilityId.").optional(),
+    // Follow-up booking — মূল completed appointment-এর reference (ঐচ্ছিক)।
+    followUpOf: z.string().trim().refine(ObjectId.isValid, "Invalid followUpOf.").optional(),
   })
   .strict();
 
@@ -70,6 +72,7 @@ const adminAppointmentFields = [
   "attendance",
   "holdExpiresAt",
   "cancelledAt",
+  "followUpOf",
   "createdAt",
   "updatedAt",
 ] as const;
@@ -79,7 +82,7 @@ export function serializeAdminAppointment(doc: Record<string, unknown>) {
   for (const field of adminAppointmentFields) {
     if (Object.prototype.hasOwnProperty.call(doc, field)) result[field] = doc[field];
   }
-  for (const field of ["patientId", "doctorId", "doctorUserId", "facilityId"] as const) {
+  for (const field of ["patientId", "doctorId", "doctorUserId", "facilityId", "followUpOf"] as const) {
     if (doc[field] !== undefined && doc[field] !== null) result[field] = String(doc[field]);
   }
   return result;

@@ -18,6 +18,7 @@ import {
   updateSlotSchema,
   type SlotMode,
 } from "../lib/slots.js";
+import { findBlockingException } from "../lib/schedule-exceptions.js";
 import { requireAuth } from "../middleware/auth.middleware.js";
 import { requireRole } from "../middleware/role.middleware.js";
 
@@ -32,7 +33,7 @@ interface EligibleDoctorProfile {
   facilityId: ObjectId | null;
 }
 
-async function getEligibleDoctorProfile(
+export async function getEligibleDoctorProfile(
   db: Db,
   userId: string,
 ): Promise<EligibleDoctorProfile | null> {
@@ -131,11 +132,23 @@ router.post("/", async (request, response, next) => {
       return;
     }
 
+    // Leave বা custom-hour exception থাকলে সেই সময়ে slot খোলা যাবে না।
+    const blockingException = await findBlockingException(db, doctor._id, localDate, {
+      start,
+      end,
+    });
+    if (blockingException) {
+      response.status(409).json({
+        success: false,
+        message: `This time is blocked by a schedule exception: ${blockingException.reason}`,
+      });
+      return;
+    }
+
     const schedules = db.collection(SCHEDULE_COLLECTION);
     try {
       await schedules.updateOne(
-        { dofacilityId: doctor.facilityId,
-            ctorId: doctor._id, localDate },
+        { doctorId: doctor._id, localDate },
         {
           $setOnInsert: {
             doctorId: doctor._id,
@@ -274,6 +287,19 @@ router.patch("/:slotId", async (request, response, next) => {
     const now = new Date();
     if (nextStartAt.getTime() <= now.getTime()) {
       response.status(400).json({ success: false, message: "Cannot move a slot into the past." });
+      return;
+    }
+
+    // Leave বা custom-hour exception-এ পড়লে slot সরানো যাবে না।
+    const blockingException = await findBlockingException(db, doctor._id, nextLocalDate, {
+      start: nextStart,
+      end: nextEnd,
+    });
+    if (blockingException) {
+      response.status(409).json({
+        success: false,
+        message: `This time is blocked by a schedule exception: ${blockingException.reason}`,
+      });
       return;
     }
 

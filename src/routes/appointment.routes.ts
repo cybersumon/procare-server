@@ -25,6 +25,10 @@ import {
 import { DailyProviderError } from "../lib/daily.js";
 import { DOCTOR_COLLECTION } from "../lib/doctor-verification.js";
 import {
+  ensureScheduleExceptionIndexes,
+  findBlockingException,
+} from "../lib/schedule-exceptions.js";
+import {
   DuplicateAppointmentReviewError,
   ReviewAppointmentIncompleteError,
   ReviewAppointmentNotFoundError,
@@ -80,13 +84,14 @@ function handleMeetingClosureError(error: unknown, response: Response): boolean 
 }
 
 function serializeAppointment(doc: Record<string, unknown>) {
-  const { _id, patientId, doctorId, doctorUserId, lifecycleVersion, ...rest } = doc;
+  const { _id, patientId, doctorId, doctorUserId, lifecycleVersion, followUpOf, ...rest } = doc;
   void lifecycleVersion;
   return {
     id: String(_id),
     patientId: String(patientId),
     doctorId: String(doctorId),
     doctorUserId: String(doctorUserId),
+    ...(followUpOf ? { followUpOf: String(followUpOf) } : {}),
     ...rest,
   };
 }
@@ -290,7 +295,12 @@ router.post("/", requireRole("user", "doctor", "operator"), async (request, resp
     const { slotId, reason } = parsed.data;
 
     const { client, db } = await getMongoConnection();
-    await Promise.all([ensureScheduleIndexes(db), ensureAppointmentIndexes(db)]);
+    await Promise.all([
+      ensureScheduleIndexes(db),
+      ensureAppointmentIndexes(db),
+      // Transaction শুরুর আগেই exception index তৈরি — transaction-এর ভিতরে index তৈরি নিষিদ্ধ।
+      ensureScheduleExceptionIndexes(db),
+    ]);
 
     const [eligibleDoctor] = await db
       .collection(DOCTOR_COLLECTION)
@@ -339,6 +349,40 @@ router.post("/", requireRole("user", "doctor", "operator"), async (request, resp
     if (eligibleDoctor.userId.equals(patientId)) {
       response.status(403).json({ success: false, message: "Cannot book an appointment with yourself." });
       return;
+    }
+
+    // Follow-up reference দিলে মূল appointment-এর মালিকানা, status ও doctor মিলিয়ে দেখি।
+    let followUpOfId: ObjectId | null = null;
+    if (parsed.data.followUpOf) {
+      followUpOfId = new ObjectId(parsed.data.followUpOf);
+      const original = await db
+        .collection(APPOINTMENT_COLLECTION)
+        .findOne({ _id: followUpOfId });
+      if (!original) {
+        response.status(404).json({ success: false, message: "Original appointment not found." });
+        return;
+      }
+      if (!(original.patientId instanceof ObjectId) || !original.patientId.equals(patientId)) {
+        response.status(403).json({
+          success: false,
+          message: "Only the patient who attended the original appointment can book a follow-up.",
+        });
+        return;
+      }
+      if (original.status !== "completed") {
+        response.status(409).json({
+          success: false,
+          message: "Follow-up can only be booked from a completed appointment.",
+        });
+        return;
+      }
+      if (!(original.doctorId instanceof ObjectId) || !original.doctorId.equals(doctorId)) {
+        response.status(400).json({
+          success: false,
+          message: "Follow-up must be booked with the original doctor.",
+        });
+        return;
+      }
     }
 
     const schedules = db.collection(SCHEDULE_COLLECTION);
@@ -418,6 +462,18 @@ router.post("/", requireRole("user", "doctor", "operator"), async (request, resp
           throw new Error("Abort booking transaction");
         }
 
+        // Doctor-এর leave/custom-hour exception থাকলে সেই সময়ে booking নেওয়া যাবে না।
+        const blockingException = await findBlockingException(
+          db,
+          doctorId,
+          String(heldSchedule.localDate),
+          { start: String(matchedSlot.start), end: String(matchedSlot.end) },
+        );
+        if (blockingException) {
+          conflictMessage = `This time is blocked by a schedule exception: ${blockingException.reason}`;
+          throw new Error("Abort booking transaction");
+        }
+
         // Client facilityId দিলে slot-এর facilityId-এর সাথে মিলতে হবে — ভুল facility-তে booking বন্ধ।
         if (parsed.data.facilityId) {
           const slotFacilityId =
@@ -487,6 +543,7 @@ router.post("/", requireRole("user", "doctor", "operator"), async (request, resp
           lifecycleVersion: 0,
           rescheduleCount: 0,
           rescheduleHistory: [],
+          followUpOf: followUpOfId,
           createdAt: now,
           updatedAt: now,
         };

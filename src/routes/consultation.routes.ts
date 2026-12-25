@@ -201,6 +201,7 @@ function getHistoryPipelineForConsultations(
               consultationId: { $toString: "$_id" },
               appointmentId: { $toString: "$appointment._id" },
               date: "$appointment.startAt",
+              doctorId: { $toString: "$appointment.doctorId" },
               doctorName: "$appointment.doctorName",
               clinic: "$appointment.clinic",
               mode: "$appointment.mode",
