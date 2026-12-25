@@ -80,13 +80,22 @@ import {
   type FacilityMembershipDocument,
 } from "../lib/facility-memberships.js";
 import {
+  appendSupportTicketReply,
   ensureSupportTicketIndexes,
   serializeAdminSupportTicket,
   SUPPORT_TICKET_COLLECTION,
   supportTicketListQuerySchema,
+  supportTicketReplySchema,
   supportTicketStatusSchema,
   type SupportTicketDocument,
 } from "../lib/support-tickets.js";
+import {
+  createOperatorSchema,
+  OperatorEmailConflictError,
+  provisionOperatorAccount,
+  type OperatorProvisioningAdapter,
+} from "../lib/operator-accounts.js";
+import { getAuth } from "../lib/auth.js";
 import {
   getHomepageConfig,
   homepageConfigUpdateSchema,
@@ -1622,5 +1631,207 @@ return router;
 
 // Production-এ আগের মতোই auth ও admin role যাচাই হয়ে factory router-এ পৌঁছায়।
 router.use(createAdminChangeRequestRouter({ getMongoConnection }));
+
+/** Better Auth-এর internalAdapter কে operator provisioning adapter-এ রূপ দিই। */
+export async function createOperatorProvisioningAdapter(): Promise<OperatorProvisioningAdapter> {
+  const auth = await getAuth();
+  const context = await auth.$context;
+  return {
+    hashPassword: (password) => context.password.hash(password),
+    createUser: (user) =>
+      context.internalAdapter.createUser(user, { method: "admin" }) as Promise<{ id: string }>,
+    linkCredentialAccount: (account) => context.internalAdapter.linkAccount(account),
+    deleteUser: (userId) => context.internalAdapter.deleteUser(userId),
+  };
+}
+
+export interface AdminDetailRouteDeps {
+  getMongoConnection: typeof getMongoConnection;
+  getProvisioningAdapter: () => Promise<OperatorProvisioningAdapter>;
+}
+
+/**
+ * Admin detail read endpoints (appointment / transaction / ticket), ticket replies
+ * এবং admin-only operator creation। Factory আকারে রাখা হয়েছে যাতে isolated
+ * in-memory DB দিয়ে route-level test চালানো যায়।
+ */
+export function createAdminDetailRouter(deps: AdminDetailRouteDeps): Router {
+  const router = Router();
+  const getConnection = deps.getMongoConnection;
+
+  router.get("/tickets/:id", async (request, response, next) => {
+    try {
+      const id = request.params.id;
+      if (typeof id !== "string" || !ObjectId.isValid(id)) {
+        response.status(400).json({ success: false, message: "Invalid support ticket ID." });
+        return;
+      }
+
+      const { db } = await getConnection();
+      await ensureSupportTicketIndexes(db);
+      const ticket = await db
+        .collection<SupportTicketDocument>(SUPPORT_TICKET_COLLECTION)
+        .findOne({ _id: new ObjectId(id) });
+      if (!ticket) {
+        response.status(404).json({ success: false, message: "Support ticket not found." });
+        return;
+      }
+
+      response.json({ success: true, data: serializeAdminSupportTicket(ticket) });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  router.post("/tickets/:id/replies", async (request, response, next) => {
+    try {
+      const id = request.params.id;
+      const parsed = supportTicketReplySchema.safeParse(request.body);
+      if (typeof id !== "string" || !ObjectId.isValid(id) || !parsed.success) {
+        response.status(400).json({ success: false, message: "Invalid support ticket reply." });
+        return;
+      }
+
+      const adminId = request.authUser?.id;
+      if (!adminId || !ObjectId.isValid(adminId)) {
+        response.status(401).json({ success: false, message: "Authentication required." });
+        return;
+      }
+
+      const { db } = await getConnection();
+      const admin = await db
+        .collection("user")
+        .findOne({ _id: new ObjectId(adminId) }, { projection: { name: 1 } });
+      const authorName =
+        typeof admin?.name === "string" && admin.name ? admin.name : "ProCare Support";
+
+      const result = await appendSupportTicketReply(
+        db,
+        new ObjectId(id),
+        {
+          id: new ObjectId().toHexString(),
+          authorRole: "admin",
+          authorId: adminId,
+          authorName,
+          message: parsed.data.message,
+          createdAt: new Date(),
+        },
+        // Admin reply-এ ticket open থাকলে in_progress-এ এগোয়; resolved/closed অপরিবর্তিত।
+        { nextStatus: "in_progress" },
+      );
+
+      if ("error" in result) {
+        response.status(result.error === "closed" ? 409 : 404).json({
+          success: false,
+          message:
+            result.error === "closed"
+              ? "Closed tickets cannot receive new replies."
+              : "Support ticket not found.",
+        });
+        return;
+      }
+
+      response.status(201).json({ success: true, data: serializeAdminSupportTicket(result.ticket) });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  router.get("/appointments/:id", async (request, response, next) => {
+    try {
+      const id = request.params.id;
+      if (typeof id !== "string" || !ObjectId.isValid(id)) {
+        response.status(400).json({ success: false, message: "Invalid appointment ID." });
+        return;
+      }
+
+      const { db } = await getConnection();
+      await ensureAppointmentIndexes(db);
+      const appointment = await db
+        .collection(APPOINTMENT_COLLECTION)
+        .findOne({ _id: new ObjectId(id) });
+      if (!appointment) {
+        response.status(404).json({ success: false, message: "Appointment not found." });
+        return;
+      }
+
+      response
+        .set("Cache-Control", "private, no-store")
+        .json({ success: true, data: serializeAdminAppointment(appointment) });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  router.get("/transactions/:id", async (request, response, next) => {
+    try {
+      const id = request.params.id;
+      if (typeof id !== "string" || !ObjectId.isValid(id)) {
+        response.status(400).json({ success: false, message: "Invalid transaction ID." });
+        return;
+      }
+
+      const { db } = await getConnection();
+      await ensurePaymentIndexes(db);
+      const transaction = await db
+        .collection(PAYMENT_COLLECTION)
+        .findOne({ _id: new ObjectId(id) });
+      if (!transaction) {
+        response.status(404).json({ success: false, message: "Transaction not found." });
+        return;
+      }
+
+      response
+        .set("Cache-Control", "private, no-store")
+        .json({ success: true, data: serializeAdminTransaction(transaction) });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  router.post("/operators", async (request, response, next) => {
+    try {
+      const parsed = createOperatorSchema.safeParse(request.body);
+      if (!parsed.success) {
+        response.status(400).json({
+          success: false,
+          message: parsed.error.issues[0]?.message ?? "Invalid operator details.",
+        });
+        return;
+      }
+
+      const { db } = await getConnection();
+      const existing = await db
+        .collection("user")
+        .findOne({ email: parsed.data.email }, { projection: { _id: 1 } });
+      if (existing) {
+        response.status(409).json({
+          success: false,
+          message: "An account with this email already exists.",
+        });
+        return;
+      }
+
+      const adapter = await deps.getProvisioningAdapter();
+      const created = await provisionOperatorAccount(adapter, parsed.data);
+      response.status(201).json({ success: true, data: created });
+    } catch (error) {
+      if (error instanceof OperatorEmailConflictError) {
+        response.status(409).json({ success: false, message: error.message });
+        return;
+      }
+      next(error);
+    }
+  });
+
+  return router;
+}
+
+router.use(
+  createAdminDetailRouter({
+    getMongoConnection,
+    getProvisioningAdapter: createOperatorProvisioningAdapter,
+  }),
+);
 
 export default router;
