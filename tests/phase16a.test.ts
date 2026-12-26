@@ -327,7 +327,7 @@ test("operator creation validates input and rejects privilege fields", () => {
 });
 
 test("operator provisioning hashes password, forces operator role, and rolls back on failure", async () => {
-  const { adapter, created, linked, deleted } = createStubAdapter();
+  const { adapter, created, linked } = createStubAdapter();
   const result = await provisionOperatorAccount(adapter, {
     name: "Operator One",
     email: "operator@example.com",

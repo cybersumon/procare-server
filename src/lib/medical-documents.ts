@@ -56,7 +56,9 @@ export interface MedicalDocumentDocument {
   title: string;
   originalFilename: string;
   storageKey: string;
-  storageProvider: "local" | "s3";
+  storageProvider: "local" | "s3" | "r2";
+  /** Immutable storage configuration reference — provider বদলালেও document accessible থাকে। */
+  storageConfigId: ObjectId | null;
   mimeType: string;
   sizeBytes: number;
   sha256: string;
@@ -69,6 +71,8 @@ export interface MedicalDocumentDocument {
   deletedBy: ObjectId | null;
   deletionReason: string | null;
   storageDeletedAt: Date | null;
+  /** Multi-instance cleanup claim — একই document দুটি instance প্রসেস করে না। */
+  cleanupClaimedAt?: Date | null;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -351,28 +355,75 @@ export interface CleanupResult {
   processed: number;
   deleted: number;
   failed: number;
+  skipped: number;
 }
+
+export const MEDICAL_CLEANUP_LOCK_COLLECTION = "medical_document_cleanup_locks";
 
 /**
  * Storage deletion যেসব document-এর জন্য ব্যর্থ হয়েছিল সেগুলো পুনরায় মুছি।
  * Idempotent — একই document একাধিকবার প্রসেস হলেও ক্ষতি নেই; কেবল DB-তে
  * সংরক্ষিত opaque storageKey মুছে ফেলা হয়, কখনো arbitrary path নয়।
+ *
+ * Multi-instance coordination: প্রতিটি document atomic claim (`findOneAndUpdate`
+ * দিয়ে `cleanupClaimedAt` সেট) করে নেওয়া হয়, তাই দুটি instance একই document
+ * একসঙ্গে প্রসেস করে না। Claim-এর TTL শেষ হলে অন্য instance পুনরায় চেষ্টা করতে পারে।
  */
 export async function cleanupPendingMedicalDocumentDeletions(
   db: Db,
   storage: { delete(key: string): Promise<void> },
   limit = 50,
+  options: { claimTtlMs?: number; now?: Date } = {},
 ): Promise<CleanupResult> {
   const collection = db.collection<MedicalDocumentDocument>(MEDICAL_DOCUMENT_COLLECTION);
-  const pending = await collection
-    .find({ status: "pending_deletion", storageDeletedAt: null })
+  const now = options.now ?? new Date();
+  const claimTtlMs = options.claimTtlMs ?? 5 * 60 * 1000;
+  const claimExpiry = new Date(now.getTime() - claimTtlMs);
+
+  const candidates = await collection
+    .find({
+      status: "pending_deletion",
+      storageDeletedAt: null,
+      $or: [
+        { cleanupClaimedAt: null },
+        { cleanupClaimedAt: { $exists: false } },
+        { cleanupClaimedAt: { $lt: claimExpiry } },
+      ],
+    })
     .limit(limit)
     .toArray();
 
   let deleted = 0;
   let failed = 0;
-  for (const document of pending) {
+  let skipped = 0;
+
+  for (const document of candidates) {
+    // Atomic claim — অন্য instance একই document নিলে claim ব্যর্থ হয়।
+    const claimed = await collection.findOneAndUpdate(
+      {
+        _id: document._id,
+        status: "pending_deletion",
+        storageDeletedAt: null,
+        $or: [
+          { cleanupClaimedAt: null },
+          { cleanupClaimedAt: { $exists: false } },
+          { cleanupClaimedAt: { $lt: claimExpiry } },
+        ],
+      },
+      { $set: { cleanupClaimedAt: now } },
+      { returnDocument: "after" },
+    );
+    if (!claimed) {
+      skipped += 1;
+      continue;
+    }
+
     if (!isValidStorageKey(document.storageKey)) {
+      // অবৈধ key কখনো মোছা হয় না; claim ছেড়ে দিই যাতে পরের cycle-এ আবার দেখা যায়।
+      await collection.updateOne(
+        { _id: document._id },
+        { $set: { cleanupClaimedAt: null, updatedAt: new Date() } },
+      );
       failed += 1;
       continue;
     }
@@ -380,18 +431,30 @@ export async function cleanupPendingMedicalDocumentDeletions(
       await storage.delete(document.storageKey);
       await collection.updateOne(
         { _id: document._id, status: "pending_deletion" },
-        { $set: { status: "deleted", storageDeletedAt: new Date(), updatedAt: new Date() } },
+        {
+          $set: {
+            status: "deleted",
+            storageDeletedAt: new Date(),
+            cleanupClaimedAt: null,
+            updatedAt: new Date(),
+          },
+        },
       );
       await db
         .collection("medical_document_quotas")
         .updateOne({ patientId: document.patientId }, { $inc: { usedBytes: -document.sizeBytes } });
       deleted += 1;
     } catch {
+      // Claim ছেড়ে দিই যাতে পরের cycle-এ পুনরায় চেষ্টা হয়।
+      await collection.updateOne(
+        { _id: document._id },
+        { $set: { cleanupClaimedAt: null, updatedAt: new Date() } },
+      );
       failed += 1;
     }
   }
 
-  return { processed: pending.length, deleted, failed };
+  return { processed: candidates.length, deleted, failed, skipped };
 }
 
 // ───────────────────────────────────────────────

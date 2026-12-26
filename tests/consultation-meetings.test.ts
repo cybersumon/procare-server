@@ -5,6 +5,7 @@ import { ObjectId, type Db, type MongoClient } from "mongodb";
 import {
   closeConsultationMeeting,
   CONSULTATION_MEETING_COLLECTION,
+  getMeetingReadiness,
   joinOnlineConsultationMeeting,
   MeetingNotReadyError,
   MeetingSetupInProgressError,
@@ -349,4 +350,51 @@ test("missing rooms recover only for active appointments", async () => {
     MeetingNotReadyError,
   );
   assert.equal(terminalRoomCreations, 1);
+});
+
+test("waiting room readiness reflects real meeting state and never exposes room access", async () => {
+  const fixture = createMemoryDb();
+
+  // Meeting শুরু হয়নি — not_started।
+  assert.equal(await getMeetingReadiness(fixture.db, fixture.appointment), "not_started");
+
+  // In-person appointment — সবসময় not_started (video নেই)।
+  assert.equal(
+    await getMeetingReadiness(fixture.db, { ...fixture.appointment, mode: "in_person" }),
+    "not_started",
+  );
+
+  // Pending appointment — এখনো meeting নেই।
+  assert.equal(
+    await getMeetingReadiness(fixture.db, { ...fixture.appointment, status: "pending" }),
+    "not_started",
+  );
+
+  // Doctor meeting শুরু করলে ready।
+  const provider: DailyProvider = {
+    async createPrivateRoom(name): Promise<DailyRoom> {
+      return { name, url: `https://demo.daily.co/${name}` };
+    },
+    async createMeetingToken() {
+      return "mocked-token";
+    },
+    async closeRoom() {},
+  };
+  await startOnlineConsultationMeeting(
+    fixture.client,
+    fixture.db,
+    fixture.appointment,
+    "test-key",
+    providerFactory(provider),
+  );
+  assert.equal(await getMeetingReadiness(fixture.db, fixture.appointment), "ready");
+
+  // Meeting বন্ধ হলে closed।
+  await closeConsultationMeeting(
+    fixture.db,
+    fixture.appointment,
+    "test-key",
+    providerFactory(provider),
+  );
+  assert.equal(await getMeetingReadiness(fixture.db, fixture.appointment), "closed");
 });

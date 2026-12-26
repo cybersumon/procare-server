@@ -110,6 +110,27 @@ async function findMeeting(
     .findOne({ appointmentId });
 }
 
+/**
+ * Waiting room-এর জন্য meeting readiness অবস্থা।
+ * কেবল প্রকৃত meeting record থেকে জানাই — room URL/token কখনো এখানে দিই না।
+ * `ready` মানে doctor meeting শুরু করেছেন এবং patient join করতে পারবেন।
+ */
+export type MeetingReadiness = "not_started" | "preparing" | "ready" | "closed";
+
+export async function getMeetingReadiness(
+  db: Db,
+  appointment: { _id: ObjectId; mode?: unknown; status?: unknown },
+): Promise<MeetingReadiness> {
+  if (appointment.mode !== "online") return "not_started";
+  if (!["confirmed", "in_progress"].includes(String(appointment.status))) return "not_started";
+  await ensureConsultationMeetingIndexes(db);
+  const meeting = await findMeeting(db, appointment._id);
+  if (!meeting) return "not_started";
+  if (meeting.state === "ready") return "ready";
+  if (meeting.state === "closed" || meeting.state === "closing") return "closed";
+  return "preparing";
+}
+
 async function reserveMeeting(
   client: MongoClient,
   db: Db,

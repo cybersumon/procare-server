@@ -87,6 +87,10 @@ export const publicDoctorQuerySchema = z
     condition: z.string().trim().max(80).optional(),
     minFee: z.coerce.number().int().min(0).optional(),
     maxFee: z.coerce.number().int().min(0).optional(),
+    /** ন্যূনতম অভিজ্ঞতা (বছর) — `experienceYears >= minExperience`। */
+    minExperience: z.coerce.number().int().min(0).max(70).optional(),
+    /** শুধু যাদের আসন্ন available slot আছে (online / in_person / যেকোনো)। */
+    availability: z.enum(["any", "online", "in_person"]).optional(),
     sort: z.enum(["newest", "fee_asc", "fee_desc", "rating_desc"]).default("newest"),
   })
   .refine(
@@ -136,6 +140,11 @@ export function buildPublicDoctorMatch(query: z.infer<typeof publicDoctorQuerySc
     if (query.minFee !== undefined) feeFilter.$gte = query.minFee;
     if (query.maxFee !== undefined) feeFilter.$lte = query.maxFee;
     match.consultationFee = feeFilter;
+  }
+
+  // অভিজ্ঞতা ফিল্টার — `experienceYears` না থাকলে doctor বাদ পড়ে (অনুমান নয়)।
+  if (query.minExperience !== undefined) {
+    match.experienceYears = { $gte: query.minExperience };
   }
 
   const andClauses: Record<string, unknown>[] = [];
@@ -206,6 +215,9 @@ export const publicDoctorProjection = {
   conditionsTreated: 1,
   averageRating: 1,
   reviewCount: { $ifNull: ["$reviewCount", 0] },
+  // প্রকৃত schedule থেকে আসা availability — অনুমান নয়।
+  nextAvailableAt: 1,
+  availableModes: 1,
   verifiedBadge: 1,
   createdAt: 1,
   updatedAt: 1,
@@ -261,12 +273,75 @@ export function publicDoctorReviewStatsStages(): Document[] {
   ];
 }
 
+/**
+ * প্রতিটি doctor-এর প্রকৃত আসন্ন availability বের করার stage।
+ * `schedules` collection-এর `slots` array থেকে শুধু `state: "available"` ও ভবিষ্যতের
+ * `startAt` নিয়ে `nextAvailableAt` (সবচেয়ে কাছের slot) ও `availableModes`
+ * (online / in_person) হিসাব করি। কোনো অনুমান নয় — "Available Now" এর মতো দাবি করি না,
+ * কারণ scheduling system instant-consult queue সমর্থন করে না।
+ */
+export function publicDoctorAvailabilitySummaryStages(now = new Date()): Document[] {
+  return [
+    {
+      $lookup: {
+        from: "schedules",
+        let: { doctorId: "$_id" },
+        pipeline: [
+          {
+            $match: {
+              $expr: { $eq: ["$doctorId", "$$doctorId"] },
+            },
+          },
+          { $unwind: "$slots" },
+          { $match: { "slots.state": "available", "slots.startAt": { $gte: now } } },
+          {
+            $group: {
+              _id: null,
+              nextAvailableAt: { $min: "$slots.startAt" },
+              modes: { $addToSet: "$slots.mode" },
+            },
+          },
+        ],
+        as: "_availability",
+      },
+    },
+    {
+      $addFields: {
+        nextAvailableAt: {
+          $ifNull: [{ $arrayElemAt: ["$_availability.nextAvailableAt", 0] }, null],
+        },
+        availableModes: {
+          $ifNull: [{ $arrayElemAt: ["$_availability.modes", 0] }, []],
+        },
+      },
+    },
+    { $project: { _availability: 0 } },
+  ];
+}
+
+/**
+ * `availability` ফিল্টার — উপরের summary stage-এর ফলাফলের উপর ভিত্তি করে।
+ * `any` হলে যেকোনো mode-এ আসন্ন slot থাকলেই যথেষ্ট; নির্দিষ্ট mode হলে সেটি থাকতে হবে।
+ */
+export function publicDoctorAvailabilityFilterStages(
+  availability: "any" | "online" | "in_person",
+): Document[] {
+  if (availability === "any") {
+    return [{ $match: { nextAvailableAt: { $ne: null } } }];
+  }
+  return [{ $match: { availableModes: availability } }];
+}
+
 export function buildPublicDoctorPipelines(
   query: z.infer<typeof publicDoctorQuerySchema>,
+  now = new Date(),
 ): { data: Document[]; count: Document[] } {
   const basePipeline: Document[] = [
     { $match: buildPublicDoctorMatch(query) },
     ...publicDoctorAccountEligibilityStages(),
+    // Availability summary সবসময় হিসাব করি — card-এ প্রকৃত next slot দেখানোর জন্য।
+    ...publicDoctorAvailabilitySummaryStages(now),
+    ...(query.availability ? publicDoctorAvailabilityFilterStages(query.availability) : []),
   ];
 
   return {

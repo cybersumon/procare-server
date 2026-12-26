@@ -1,12 +1,15 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import { test } from "node:test";
+import { ObjectId } from "mongodb";
 
 import app from "../src/index.js";
 import {
   appointmentListQuerySchema,
+  canAccessAppointment,
   cancelAppointmentSchema,
   canDoctorTransitionStatus,
+  canPatientCancelAppointment,
   createAppointmentSchema,
   doctorAppointmentStatusSchema,
   generateBookingReference,
@@ -48,6 +51,35 @@ test("appointment status transitions and booking reference generation", () => {
 
   const ref = generateBookingReference();
   assert.match(ref, /^PRC-[0-9A-F]{8}$/);
+});
+
+test("two distinct patients cannot access each other's real appointment records", () => {
+  // দুটি আলাদা patient ও তাদের নিজস্ব appointment — guessed/nonexistent ID নয়।
+  const patientA = new ObjectId();
+  const patientB = new ObjectId();
+  const doctorUserId = new ObjectId();
+  const appointmentA = { patientId: patientA, doctorUserId, status: "pending" };
+  const appointmentB = { patientId: patientB, doctorUserId, status: "pending" };
+
+  // নিজের record — অনুমোদিত।
+  assert.equal(canAccessAppointment({ id: String(patientA), role: "user" }, appointmentA), true);
+  assert.equal(canAccessAppointment({ id: String(patientB), role: "user" }, appointmentB), true);
+
+  // অন্যের actual record — প্রত্যাখ্যাত।
+  assert.equal(canAccessAppointment({ id: String(patientA), role: "user" }, appointmentB), false);
+  assert.equal(canAccessAppointment({ id: String(patientB), role: "user" }, appointmentA), false);
+
+  // Assigned doctor ও admin — অনুমোদিত; অন্য doctor — নয়।
+  assert.equal(canAccessAppointment({ id: String(doctorUserId), role: "doctor" }, appointmentA), true);
+  assert.equal(canAccessAppointment({ id: String(new ObjectId()), role: "doctor" }, appointmentA), false);
+  assert.equal(canAccessAppointment({ id: String(new ObjectId()), role: "admin" }, appointmentA), true);
+
+  // Cancel কেবল owning patient, শুধু pending অবস্থায়।
+  assert.equal(canPatientCancelAppointment({ id: String(patientA), role: "user" }, appointmentA), true);
+  assert.equal(canPatientCancelAppointment({ id: String(patientA), role: "user" }, appointmentB), false);
+  assert.equal(canPatientCancelAppointment({ id: String(patientA), role: "user" }, { ...appointmentA, status: "confirmed" }), false);
+  assert.equal(canPatientCancelAppointment({ id: String(doctorUserId), role: "doctor" }, appointmentA), false);
+  assert.equal(canPatientCancelAppointment({ id: String(patientA), role: "admin" }, appointmentA), false);
 });
 
 test("admin appointment serialization keeps booking fields and excludes clinical data", () => {

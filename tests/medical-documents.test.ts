@@ -37,6 +37,7 @@ import medicalDocumentRoutes, {
   setMedicalDocumentAuthForTests,
   setMedicalDocumentConnectionForTests,
 } from "../src/routes/medical-document.routes.js";
+import { setMedicalDocumentRateLimitConsumerForTests } from "../src/lib/medical-document-rate-limit.js";
 import { isTestDatabaseAvailable, openIsolatedTestDatabase } from "./helpers/test-db.js";
 
 // ───────────────────────────────────────────────
@@ -318,6 +319,13 @@ function createMemoryDb(): MemoryDb {
         if ("$gt" in operator) {
           return (doc[key] as Date) > (operator.$gt as Date);
         }
+        if ("$lt" in operator) {
+          return (doc[key] as Date) < (operator.$lt as Date);
+        }
+        if ("$exists" in operator) {
+          const exists = key in doc && doc[key] !== undefined;
+          return operator.$exists === true ? exists : !exists;
+        }
         if ("$regex" in operator) {
           return new RegExp(String(operator.$regex), String(operator.$options ?? "")).test(
             String(doc[key] ?? ""),
@@ -504,6 +512,11 @@ async function startServer(
   setMedicalStorageForTests(storage);
   setMalwareScannerForTests(createScanner(options.scanner ?? "clean"));
   setMedicalDocumentConnectionForTests(async () => ({ db: memory.db }));
+  // Test-এ rate limit consumer inject — real Mongo connection ছোঁয়া হয় না।
+  setMedicalDocumentRateLimitConsumerForTests(async () => ({
+    allowed: true,
+    retryAfterSeconds: 1,
+  }));
   setMedicalDocumentAuthForTests((request, _response, next) => {
     request.authUser = {
       id: options.actor.id,
@@ -527,6 +540,7 @@ async function startServer(
     setMalwareScannerForTests(undefined);
     setMedicalDocumentConnectionForTests(null);
     setMedicalDocumentAuthForTests(null);
+    setMedicalDocumentRateLimitConsumerForTests(null);
   });
 
   const address = server.address();
@@ -1183,6 +1197,85 @@ test("production fails closed when the malware scanner is unavailable", async (c
   assert.equal(storage.objects.size, 0);
   const quota = memory.docs("medical_document_quotas")[0];
   assert.equal(Number(quota?.usedBytes ?? 0), 0);
+});
+
+test("upload rate limit blocks excessive uploads with 429", async (context) => {
+  const patientId = new ObjectId();
+  const { baseUrl } = await startServer(context, {
+    actor: { id: patientId.toHexString(), role: "user" },
+  });
+
+  // প্রথম upload অনুমোদিত, দ্বিতীয়টি rate limited।
+  let calls = 0;
+  setMedicalDocumentRateLimitConsumerForTests(async () => {
+    calls += 1;
+    return calls === 1
+      ? { allowed: true, retryAfterSeconds: 1 }
+      : { allowed: false, retryAfterSeconds: 60 };
+  });
+
+  const first = await uploadRequest(baseUrl);
+  assert.equal(first.status, 201);
+
+  const second = await uploadRequest(baseUrl);
+  assert.equal(second.status, 429);
+  assert.equal(second.headers.get("retry-after"), "60");
+});
+
+test("direct preview and download enforce appointment-scoped consent", async (context) => {
+  const patientId = new ObjectId();
+  const doctorId = new ObjectId();
+  const { baseUrl, memory } = await startServer(context, {
+    actor: { id: patientId.toHexString(), role: "user" },
+  });
+
+  const upload = await uploadRequest(baseUrl);
+  const { data } = (await upload.json()) as { data: { id: string } };
+
+  memory.docs("doctor_profiles").push({
+    _id: new ObjectId(),
+    userId: doctorId,
+    verificationStatus: "approved",
+    verifiedBadge: true,
+  });
+  memory.docs("user").push({ _id: doctorId, role: "doctor", accountStatus: "active" });
+
+  // Share একটি completed appointment-এর জন্য — direct preview/download নয়।
+  const completedAppointmentId = new ObjectId();
+  memory.docs("appointments").push({
+    _id: completedAppointmentId,
+    patientId,
+    doctorUserId: doctorId,
+    status: "completed",
+  });
+  memory.docs(MEDICAL_DOCUMENT_SHARE_COLLECTION).push({
+    _id: new ObjectId(),
+    documentId: new ObjectId(data.id),
+    patientId,
+    doctorUserId: doctorId,
+    appointmentId: completedAppointmentId,
+    expiresAt: null,
+    revokedAt: null,
+    revokedBy: null,
+    createdBy: patientId,
+    createdAt: new Date(),
+    updatedAt: new Date(),
+  });
+
+  setMedicalDocumentAuthForTests((request, _response, next) => {
+    request.authUser = {
+      id: doctorId.toHexString(),
+      email: "doctor@demo.test",
+      role: "doctor",
+      accountStatus: "active",
+    };
+    next();
+  });
+
+  const preview = await fetch(`${baseUrl}/api/medical-documents/${data.id}/preview`);
+  assert.equal(preview.status, 403);
+  const download = await fetch(`${baseUrl}/api/medical-documents/${data.id}/download`);
+  assert.equal(download.status, 403);
 });
 
 test("storage config errors surface as 503 rather than leaking details", async (context) => {

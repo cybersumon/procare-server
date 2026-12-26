@@ -291,6 +291,13 @@ const rateLimitConfigSchema = z.object({
   RATE_LIMIT_CONTACT_TICKET_MAX: z.coerce.number().int().min(1).max(10000).default(5),
   RATE_LIMIT_CONTACT_TICKET_WINDOW_SECONDS: z.coerce.number().int().min(1).max(86400).default(900),
   RATE_LIMIT_AVATAR_UPLOAD_MAX: z.coerce.number().int().min(1).max(10000).default(5),
+  RATE_LIMIT_MEDICAL_DOCUMENT_UPLOAD_MAX: z.coerce.number().int().min(1).max(10000).default(10),
+  RATE_LIMIT_MEDICAL_DOCUMENT_UPLOAD_WINDOW_SECONDS: z.coerce
+    .number()
+    .int()
+    .min(1)
+    .max(86400)
+    .default(900),
   RATE_LIMIT_AVATAR_UPLOAD_WINDOW_SECONDS: z.coerce.number().int().min(1).max(86400).default(900),
 });
 
@@ -305,6 +312,7 @@ export interface RateLimitConfig {
   doctorSearch: { max: number; windowSeconds: number };
   contactTicket: { max: number; windowSeconds: number };
   avatarUpload: { max: number; windowSeconds: number };
+  medicalDocumentUpload: { max: number; windowSeconds: number };
 }
 
 export function parseRateLimitConfig(
@@ -356,6 +364,10 @@ export function parseRateLimitConfig(
     avatarUpload: {
       max: result.data.RATE_LIMIT_AVATAR_UPLOAD_MAX,
       windowSeconds: result.data.RATE_LIMIT_AVATAR_UPLOAD_WINDOW_SECONDS,
+    },
+    medicalDocumentUpload: {
+      max: result.data.RATE_LIMIT_MEDICAL_DOCUMENT_UPLOAD_MAX,
+      windowSeconds: result.data.RATE_LIMIT_MEDICAL_DOCUMENT_UPLOAD_WINDOW_SECONDS,
     },
   };
 }
@@ -560,7 +572,7 @@ const optionalInt = (min: number, max: number) =>
 const medicalStorageConfigSchema = z.object({
   MEDICAL_STORAGE_PROVIDER: z.preprocess(
     blankToUndefined,
-    z.enum(["local", "s3"]).default("local"),
+    z.enum(["local", "s3", "r2"]).default("local"),
   ),
   MEDICAL_STORAGE_LOCAL_DIR: optionalTrimmedString,
   MEDICAL_STORAGE_S3_BUCKET: optionalTrimmedString,
@@ -574,6 +586,8 @@ const medicalStorageConfigSchema = z.object({
     z.enum(["AES256", "aws:kms"]).optional(),
   ),
   MEDICAL_STORAGE_S3_KMS_KEY_ID: optionalTrimmedString,
+  // Cloudflare R2 — account ID থেকে endpoint তৈরি হয় (region সবসময় "auto")।
+  MEDICAL_STORAGE_R2_ACCOUNT_ID: optionalTrimmedString,
   MEDICAL_MAX_FILE_BYTES: optionalInt(1, 200 * 1024 * 1024),
   MEDICAL_MAX_PATIENT_BYTES: optionalInt(1, 2 * 1024 * 1024 * 1024),
   MEDICAL_SCANNER_PROVIDER: z.preprocess(
@@ -584,6 +598,8 @@ const medicalStorageConfigSchema = z.object({
   MEDICAL_CLAMAV_PORT: optionalInt(1, 65535),
   MEDICAL_CLAMAV_TIMEOUT_MS: optionalInt(100, 120_000),
   MEDICAL_SCANNER_DEV_BYPASS: optionalBooleanFlag,
+  // Database-backed credential encryption key (32-byte base64/hex)।
+  MEDICAL_CONFIG_ENCRYPTION_KEY: optionalTrimmedString,
 });
 
 export type MedicalStorageConfig = z.infer<typeof medicalStorageConfigSchema>;

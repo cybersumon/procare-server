@@ -6,6 +6,7 @@ import { getDailyApiKey } from "../config/env.js";
 import {
   APPOINTMENT_COLLECTION,
   appointmentListQuerySchema,
+  canAccessAppointment,
   cancelAppointmentSchema,
   canDoctorTransitionStatus,
   createAppointmentSchema,
@@ -195,11 +196,20 @@ router.get("/:id", async (request, response, next) => {
     }
 
     const actorId = request.authUser?.id;
-    const isAdmin = request.authUser?.role === "admin";
-    const isPatient = String(appointment.patientId) === actorId;
-    const isDoctor = String(appointment.doctorUserId) === actorId;
+    const actorRole = request.authUser?.role ?? "";
+    const isAdmin = actorRole === "admin";
 
-    if (!isAdmin && !isPatient && !isDoctor) {
+    // Ownership predicate এক জায়গায় — patient/doctor/admin নিয়ম একই থাকে।
+    if (
+      !actorId ||
+      !canAccessAppointment(
+        { id: actorId, role: actorRole },
+        {
+          patientId: appointment.patientId,
+          doctorUserId: appointment.doctorUserId,
+        },
+      )
+    ) {
       response.status(403).json({ success: false, message: "Access denied." });
       return;
     }

@@ -4,20 +4,29 @@ import { chmod, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { Readable } from "node:stream";
 
+import {
+  DeleteObjectCommand,
+  GetObjectCommand,
+  HeadBucketCommand,
+  HeadObjectCommand,
+  PutObjectCommand,
+  S3Client,
+} from "@aws-sdk/client-s3";
+
 import { getMedicalStorageConfig, isProductionEnvironment } from "../config/env.js";
 
 /**
- * Private medical document storage abstraction।
+ * Private medical document storage abstraction (Phase 16B.4.2)।
  *
- * - `local`: private filesystem directory (persistent disk প্রয়োজন; Vercel/serverless
- *   ephemeral filesystem-এ ব্যবহার করা যাবে না)।
- * - `s3`: S3-compatible private bucket (HTTPS বাধ্যতামূলক; bucket অবশ্যই private)।
+ * - `local`: private filesystem directory (persistent disk প্রয়োজন)।
+ * - `s3`: Amazon S3 — official AWS SDK v3, private bucket, SSE সমর্থিত।
+ * - `r2`: Cloudflare R2 — S3-compatible endpoint, region `auto`, শুধু AES256 SSE।
  *
  * কখনোই ImgBB বা কোনো public directory ব্যবহার করা হয় না। Storage key সবসময়
  * server-side opaque (UUID ভিত্তিক) — user-supplied path কখনো গ্রহণ করা হয় না।
  */
 
-export type MedicalStorageProvider = "local" | "s3";
+export type MedicalStorageProvider = "local" | "s3" | "r2";
 
 export interface StoredObject {
   key: string;
@@ -73,7 +82,7 @@ function resolveLocalPath(baseDir: string, key: string): string {
   return resolved;
 }
 
-class LocalMedicalStorage implements MedicalStorage {
+export class LocalMedicalStorage implements MedicalStorage {
   readonly provider = "local" as const;
   private readonly baseDir: string;
 
@@ -138,135 +147,95 @@ class LocalMedicalStorage implements MedicalStorage {
   }
 }
 
+export interface S3CompatibleStorageOptions {
+  provider: "s3" | "r2";
+  bucket: string;
+  region: string;
+  endpoint?: string;
+  accessKeyId?: string;
+  secretAccessKey?: string;
+  forcePathStyle?: boolean;
+  sse?: string;
+  kmsKeyId?: string;
+  /** Test-এ injected client (mocked SDK)। */
+  client?: S3Client;
+}
+
 /**
- * S3-compatible storage — AWS Signature V4 নিজে implement করা হয়েছে যাতে
- * অতিরিক্ত dependency ছাড়াই S3/MinIO/R2-এর সাথে কাজ করে।
- * Bucket অবশ্যই private হতে হবে; কোনো public URL তৈরি বা ফেরত দেওয়া হয় না।
+ * Amazon S3 ও Cloudflare R2 — official AWS SDK v3 (`@aws-sdk/client-s3`)।
+ * Bucket অবশ্যই private; কোনো public URL তৈরি বা ফেরত দেওয়া হয় না।
  */
-class S3MedicalStorage implements MedicalStorage {
-  readonly provider = "s3" as const;
+export class S3CompatibleMedicalStorage implements MedicalStorage {
+  readonly provider: "s3" | "r2";
   private readonly bucket: string;
-  private readonly region: string;
-  private readonly endpoint: string;
-  private readonly accessKeyId: string;
-  private readonly secretAccessKey: string;
-  private readonly forcePathStyle: boolean;
   private readonly sse: string | undefined;
   private readonly kmsKeyId: string | undefined;
+  private readonly client: S3Client;
 
-  constructor(config: {
-    bucket: string;
-    region: string;
-    endpoint: string;
-    accessKeyId: string;
-    secretAccessKey: string;
-    forcePathStyle: boolean;
-    sse?: string;
-    kmsKeyId?: string;
-  }) {
-    this.bucket = config.bucket;
-    this.region = config.region;
-    this.endpoint = config.endpoint.replace(/\/$/, "");
-    this.accessKeyId = config.accessKeyId;
-    this.secretAccessKey = config.secretAccessKey;
-    this.forcePathStyle = config.forcePathStyle;
-    this.sse = config.sse;
-    this.kmsKeyId = config.kmsKeyId;
+  constructor(options: S3CompatibleStorageOptions) {
+    this.provider = options.provider;
+    this.bucket = options.bucket;
+    this.sse = options.sse;
+    this.kmsKeyId = options.kmsKeyId;
+
+    if (options.client) {
+      this.client = options.client;
+      return;
+    }
+
+    // Credential chain: explicit key থাকলে সেটি, নাহলে SDK-র default chain
+    // (env / shared config / instance role)।
+    const credentials =
+      options.accessKeyId && options.secretAccessKey
+        ? { accessKeyId: options.accessKeyId, secretAccessKey: options.secretAccessKey }
+        : undefined;
+
+    this.client = new S3Client({
+      region: options.region,
+      endpoint: options.endpoint,
+      forcePathStyle: options.forcePathStyle === true,
+      credentials,
+    });
   }
 
-  private objectUrl(key: string): string {
+  private assertKey(key: string): void {
     if (!isValidStorageKey(key)) throw new MedicalStorageConfigError("Invalid storage key.");
-    if (this.forcePathStyle) return `${this.endpoint}/${this.bucket}/${key}`;
-    const url = new URL(this.endpoint);
-    return `${url.protocol}//${this.bucket}.${url.host}/${key}`;
-  }
-
-  private signRequest(
-    method: string,
-    url: string,
-    payloadHash: string,
-    extraHeaders: Record<string, string> = {},
-  ): Record<string, string> {
-    const parsed = new URL(url);
-    const now = new Date();
-    const amzDate = now.toISOString().replace(/[:-]|\.\d{3}/g, "");
-    const dateStamp = amzDate.slice(0, 8);
-
-    const headers: Record<string, string> = {
-      host: parsed.host,
-      "x-amz-content-sha256": payloadHash,
-      "x-amz-date": amzDate,
-      ...extraHeaders,
-    };
-    const sortedKeys = Object.keys(headers).sort();
-    const canonicalHeaders = sortedKeys
-      .map((key) => `${key}:${headers[key].trim()}\n`)
-      .join("");
-    const signedHeaders = sortedKeys.join(";");
-    const canonicalRequest = [
-      method,
-      parsed.pathname,
-      parsed.searchParams.toString(),
-      canonicalHeaders,
-      signedHeaders,
-      payloadHash,
-    ].join("\n");
-
-    const credentialScope = `${dateStamp}/${this.region}/s3/aws4_request`;
-    const stringToSign = [
-      "AWS4-HMAC-SHA256",
-      amzDate,
-      credentialScope,
-      crypto.createHash("sha256").update(canonicalRequest).digest("hex"),
-    ].join("\n");
-
-    const signingKey = this.deriveSigningKey(dateStamp);
-    const signature = crypto
-      .createHmac("sha256", signingKey)
-      .update(stringToSign)
-      .digest("hex");
-
-    return {
-      ...headers,
-      authorization: `AWS4-HMAC-SHA256 Credential=${this.accessKeyId}/${credentialScope}, SignedHeaders=${signedHeaders}, Signature=${signature}`,
-    };
-  }
-
-  private deriveSigningKey(dateStamp: string): Buffer {
-    const kDate = crypto
-      .createHmac("sha256", `AWS4${this.secretAccessKey}`)
-      .update(dateStamp)
-      .digest();
-    const kRegion = crypto.createHmac("sha256", kDate).update(this.region).digest();
-    const kService = crypto.createHmac("sha256", kRegion).update("s3").digest();
-    return crypto.createHmac("sha256", kService).update("aws4_request").digest();
   }
 
   async put(key: string, data: Buffer, contentType: string): Promise<StoredObject> {
-    const url = this.objectUrl(key);
-    const payloadHash = crypto.createHash("sha256").update(data).digest("hex");
-    const extra: Record<string, string> = { "content-type": contentType };
-    if (this.sse) {
-      extra["x-amz-server-side-encryption"] = this.sse;
-      if (this.sse === "aws:kms" && this.kmsKeyId) {
-        extra["x-amz-server-side-encryption-aws-kms-key-id"] = this.kmsKeyId;
-      }
-    }
-    const headers = this.signRequest("PUT", url, payloadHash, extra);
-
-    let response: Response;
+    this.assertKey(key);
     try {
-      response = await fetch(url, {
-        method: "PUT",
-        headers,
-        body: new Uint8Array(data),
-        signal: AbortSignal.timeout(30_000),
-      });
+      await this.client.send(
+        new PutObjectCommand({
+          Bucket: this.bucket,
+          Key: key,
+          Body: data,
+          ContentType: contentType,
+          ContentLength: data.length,
+          ServerSideEncryption: this.sse as "AES256" | "aws:kms" | undefined,
+          SSEKMSKeyId: this.sse === "aws:kms" ? this.kmsKeyId : undefined,
+        }),
+      );
     } catch {
       throw new MedicalStorageUnavailableError();
     }
-    if (!response.ok) throw new MedicalStorageUnavailableError();
     return { key, size: data.length };
+  }
+
+  async getBuffer(key: string): Promise<Buffer> {
+    this.assertKey(key);
+    try {
+      const result = await this.client.send(
+        new GetObjectCommand({ Bucket: this.bucket, Key: key }),
+      );
+      const body = result.Body;
+      if (!body) throw new MedicalStorageUnavailableError();
+      const bytes = await body.transformToByteArray();
+      return Buffer.from(bytes);
+    } catch (error) {
+      if (error instanceof MedicalStorageUnavailableError) throw error;
+      throw new MedicalStorageUnavailableError();
+    }
   }
 
   async getStream(key: string): Promise<Readable> {
@@ -274,38 +243,20 @@ class S3MedicalStorage implements MedicalStorage {
     return Readable.from(buffer);
   }
 
-  async getBuffer(key: string): Promise<Buffer> {
-    const url = this.objectUrl(key);
-    const headers = this.signRequest("GET", url, crypto.createHash("sha256").update("").digest("hex"));
-    let response: Response;
-    try {
-      response = await fetch(url, { method: "GET", headers, signal: AbortSignal.timeout(30_000) });
-    } catch {
-      throw new MedicalStorageUnavailableError();
-    }
-    if (!response.ok) throw new MedicalStorageUnavailableError();
-    return Buffer.from(await response.arrayBuffer());
-  }
-
   async delete(key: string): Promise<void> {
-    const url = this.objectUrl(key);
-    const headers = this.signRequest("DELETE", url, crypto.createHash("sha256").update("").digest("hex"));
-    let response: Response;
+    this.assertKey(key);
     try {
-      response = await fetch(url, { method: "DELETE", headers, signal: AbortSignal.timeout(30_000) });
+      await this.client.send(new DeleteObjectCommand({ Bucket: this.bucket, Key: key }));
     } catch {
       throw new MedicalStorageUnavailableError();
     }
-    // 404 মানে object আগেই নেই — idempotent delete।
-    if (!response.ok && response.status !== 404) throw new MedicalStorageUnavailableError();
   }
 
   async exists(key: string): Promise<boolean> {
-    const url = this.objectUrl(key);
-    const headers = this.signRequest("HEAD", url, crypto.createHash("sha256").update("").digest("hex"));
+    this.assertKey(key);
     try {
-      const response = await fetch(url, { method: "HEAD", headers, signal: AbortSignal.timeout(15_000) });
-      return response.ok;
+      await this.client.send(new HeadObjectCommand({ Bucket: this.bucket, Key: key }));
+      return true;
     } catch {
       return false;
     }
@@ -313,13 +264,10 @@ class S3MedicalStorage implements MedicalStorage {
 
   async healthCheck(): Promise<{ ok: boolean; reason?: string }> {
     try {
-      const url = `${this.endpoint}/${this.forcePathStyle ? this.bucket : ""}`.replace(/\/$/, "");
-      const headers = this.signRequest("HEAD", url, crypto.createHash("sha256").update("").digest("hex"));
-      const response = await fetch(url, { method: "HEAD", headers, signal: AbortSignal.timeout(10_000) });
-      if (response.ok) return { ok: true };
-      return { ok: false, reason: `S3 bucket check failed (HTTP ${response.status}).` };
+      await this.client.send(new HeadBucketCommand({ Bucket: this.bucket }));
+      return { ok: true };
     } catch {
-      return { ok: false, reason: "S3 storage endpoint is unreachable." };
+      return { ok: false, reason: "Storage bucket is not reachable with the configured credentials." };
     }
   }
 }
@@ -331,26 +279,47 @@ export function getMedicalStorage(): MedicalStorage {
   if (cachedStorage) return cachedStorage;
   const config = getMedicalStorageConfig();
 
-  if (config.MEDICAL_STORAGE_PROVIDER === "s3") {
+  if (config.MEDICAL_STORAGE_PROVIDER === "s3" || config.MEDICAL_STORAGE_PROVIDER === "r2") {
+    const isR2 = config.MEDICAL_STORAGE_PROVIDER === "r2";
     const missing = [
       !config.MEDICAL_STORAGE_S3_BUCKET && "MEDICAL_STORAGE_S3_BUCKET",
-      !config.MEDICAL_STORAGE_S3_REGION && "MEDICAL_STORAGE_S3_REGION",
-      !config.MEDICAL_STORAGE_S3_ENDPOINT && "MEDICAL_STORAGE_S3_ENDPOINT",
+      !isR2 && !config.MEDICAL_STORAGE_S3_REGION && "MEDICAL_STORAGE_S3_REGION",
+      !isR2 && !config.MEDICAL_STORAGE_S3_ENDPOINT && "MEDICAL_STORAGE_S3_ENDPOINT",
+      isR2 && !config.MEDICAL_STORAGE_R2_ACCOUNT_ID && "MEDICAL_STORAGE_R2_ACCOUNT_ID",
       !config.MEDICAL_STORAGE_S3_ACCESS_KEY_ID && "MEDICAL_STORAGE_S3_ACCESS_KEY_ID",
       !config.MEDICAL_STORAGE_S3_SECRET_ACCESS_KEY && "MEDICAL_STORAGE_S3_SECRET_ACCESS_KEY",
     ].filter(Boolean);
     if (missing.length > 0) {
       throw new MedicalStorageConfigError(
-        `S3 medical storage is not configured: ${missing.join(", ")}.`,
+        `Medical storage is not configured: ${missing.join(", ")}.`,
       );
     }
+
+    if (isR2) {
+      const accountId = config.MEDICAL_STORAGE_R2_ACCOUNT_ID!;
+      const endpoint = `https://${accountId.toLowerCase()}.r2.cloudflarestorage.com`;
+      cachedStorage = new S3CompatibleMedicalStorage({
+        provider: "r2",
+        bucket: config.MEDICAL_STORAGE_S3_BUCKET!,
+        region: "auto",
+        endpoint,
+        accessKeyId: config.MEDICAL_STORAGE_S3_ACCESS_KEY_ID!,
+        secretAccessKey: config.MEDICAL_STORAGE_S3_SECRET_ACCESS_KEY!,
+        forcePathStyle: true,
+        // R2 শুধু AES256 SSE সমর্থন করে; aws:kms গ্রহণযোগ্য নয়।
+        sse: config.MEDICAL_STORAGE_S3_SSE === "AES256" ? "AES256" : undefined,
+      });
+      return cachedStorage;
+    }
+
     if (
       isProductionEnvironment() &&
       !(config.MEDICAL_STORAGE_S3_ENDPOINT ?? "").startsWith("https://")
     ) {
       throw new MedicalStorageConfigError("S3 medical storage endpoint must use HTTPS in production.");
     }
-    cachedStorage = new S3MedicalStorage({
+    cachedStorage = new S3CompatibleMedicalStorage({
+      provider: "s3",
       bucket: config.MEDICAL_STORAGE_S3_BUCKET!,
       region: config.MEDICAL_STORAGE_S3_REGION!,
       endpoint: config.MEDICAL_STORAGE_S3_ENDPOINT!,

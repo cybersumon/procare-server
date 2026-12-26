@@ -117,6 +117,67 @@ export function getMalwareScanner(): MalwareScanner {
   return cachedScanner;
 }
 
+export interface ScannerHealth {
+  provider: "clamav" | "disabled";
+  configured: boolean;
+  reachable: boolean;
+  reason: string | null;
+}
+
+/**
+ * ClamAV connection status — clamd TCP-তে `PING` পাঠিয়ে `PONG` প্রত্যাশা করি।
+ * শুধু configuration থাকলেই "connected" বলা হয় না; প্রকৃত round-trip যাচাই হয়।
+ */
+export async function getScannerHealth(): Promise<ScannerHealth> {
+  const config = getMedicalStorageConfig();
+  const provider = config.MEDICAL_SCANNER_PROVIDER;
+
+  if (provider !== "clamav" || !config.MEDICAL_CLAMAV_HOST) {
+    return {
+      provider: "disabled",
+      configured: false,
+      reachable: false,
+      reason: "ClamAV is not configured. Production uploads fail closed.",
+    };
+  }
+
+  const host = config.MEDICAL_CLAMAV_HOST;
+  const port = config.MEDICAL_CLAMAV_PORT ?? 3310;
+  const timeoutMs = Math.min(config.MEDICAL_CLAMAV_TIMEOUT_MS ?? 15_000, 5_000);
+
+  const reachable = await new Promise<boolean>((resolve) => {
+    const socket = new net.Socket();
+    let settled = false;
+    let response = "";
+
+    const finish = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      socket.destroy();
+      resolve(ok);
+    };
+
+    socket.setTimeout(timeoutMs);
+    socket.on("timeout", () => finish(false));
+    socket.on("error", () => finish(false));
+    socket.on("data", (chunk) => {
+      response += chunk.toString("utf8");
+      if (response.includes("PONG")) finish(true);
+    });
+    socket.on("close", () => finish(false));
+    socket.connect(port, host, () => {
+      socket.write("zPING\0");
+    });
+  });
+
+  return {
+    provider: "clamav",
+    configured: true,
+    reachable,
+    reason: reachable ? null : "ClamAV clamd is not reachable at the configured host and port.",
+  };
+}
+
 export function setMalwareScannerForTests(scanner: MalwareScanner | undefined): void {
   cachedScanner = scanner;
 }

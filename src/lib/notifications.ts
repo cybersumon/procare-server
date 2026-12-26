@@ -18,6 +18,9 @@ export const notificationTypeSchema = z.enum([
   "consultation_completed",
   "prescription_available",
   "new_review",
+  // Reminder — upcoming appointment ও doctor-defined follow-up।
+  "appointment_reminder",
+  "follow_up_reminder",
 ]);
 
 export const notificationResourceTypeSchema = z.enum([
@@ -106,7 +109,8 @@ function createRecipientEvent(input: {
   message: string;
   resourceType: NotificationResourceType;
   resourceId: ObjectId;
-  eventVersion?: number;
+  /** একই resource-এর ভিন্ন ভিন্ন event আলাদা করতে (যেমন reminder window)। */
+  eventVersion?: number | string;
 }): NotificationEvent {
   const { eventVersion, ...event } = input;
   return createEvent({
@@ -272,6 +276,47 @@ export function newReviewEvent(input: {
     message: "A patient has left a review for a completed appointment.",
     resourceType: "review",
     resourceId: input.reviewId,
+  });
+}
+
+/**
+ * Upcoming appointment reminder — একই appointment-এর জন্য একবারই (eventKey unique)।
+ * `windowLabel` (যেমন "1 hour") message-এ যায়; eventKey-তে slug ব্যবহার করি
+ * কারণ eventKey regex শুধু [A-Za-z0-9:_-] অনুমোদন করে।
+ */
+export function appointmentReminderEvent(input: {
+  appointmentId: ObjectId;
+  patientId: ObjectId;
+  windowLabel: string;
+}): NotificationEvent {
+  const windowSlug = input.windowLabel.trim().toLowerCase().replace(/[^a-z0-9]+/g, "-");
+  return createRecipientEvent({
+    recipientId: input.patientId,
+    type: "appointment_reminder",
+    title: "Upcoming appointment",
+    message: `Your appointment starts in about ${input.windowLabel}.`,
+    resourceType: "appointment",
+    resourceId: input.appointmentId,
+    eventVersion: windowSlug,
+  });
+}
+
+/**
+ * Doctor-defined follow-up reminder — consultation-এ followUpDate থাকলে।
+ * একই follow-up-এর জন্য একবারই (eventKey unique)।
+ */
+export function followUpReminderEvent(input: {
+  consultationId: ObjectId;
+  patientId: ObjectId;
+  doctorName: string;
+}): NotificationEvent {
+  return createRecipientEvent({
+    recipientId: input.patientId,
+    type: "follow_up_reminder",
+    title: "Follow-up reminder",
+    message: `Your doctor ${input.doctorName} recommended a follow-up visit.`,
+    resourceType: "consultation",
+    resourceId: input.consultationId,
   });
 }
 

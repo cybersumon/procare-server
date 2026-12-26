@@ -40,6 +40,7 @@ export const requireAuth: RequestHandler = async (
 
     let userId: string;
     let jwtTokenVersion: unknown;
+    let jwtIssuedAt: number | undefined;
 
     try {
         const config = getAuthConfig();
@@ -66,6 +67,7 @@ export const requireAuth: RequestHandler = async (
 
         userId = payload.sub;
         jwtTokenVersion = payload.tokenVersion;
+        jwtIssuedAt = typeof payload.iat === "number" ? payload.iat : undefined;
     } catch {
         response.status(401).json({
             success: false,
@@ -138,6 +140,7 @@ if (!isTokenVersionValid(jwtTokenVersion, user.tokenVersion)) {
   email: user.email,
   role: user.role as UserRole,
   accountStatus: "active",
+  issuedAt: jwtIssuedAt,
 };
 
         next();

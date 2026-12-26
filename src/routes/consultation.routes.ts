@@ -6,6 +6,7 @@ import { getDailyApiKey } from "../config/env.js";
 import { APPOINTMENT_COLLECTION } from "../lib/appointments.js";
 import {
   DailyConfigurationUnavailableError,
+  getMeetingReadiness,
   joinOnlineConsultationMeeting,
   MeetingNotReadyError,
   MeetingSetupInProgressError,
@@ -393,6 +394,69 @@ router.post(
       response.json({ success: true, data });
     } catch (error) {
       handleMeetingError(error, response, next);
+    }
+  },
+);
+
+/**
+ * GET /api/consultations/appointments/:appointmentId/meeting/status
+ * Waiting room readiness — owning patient বা assigned doctor দেখতে পারেন।
+ * Room URL/token কখনো এখানে ফেরত দিই না; শুধু readiness অবস্থা।
+ */
+router.get(
+  "/appointments/:appointmentId/meeting/status",
+  async (request, response, next) => {
+    try {
+      const appointmentId = request.params.appointmentId;
+      const actor = request.authUser;
+      if (
+        typeof appointmentId !== "string" ||
+        !ObjectId.isValid(appointmentId) ||
+        !actor ||
+        !ObjectId.isValid(actor.id)
+      ) {
+        response.status(400).json({ success: false, message: "Invalid meeting status request." });
+        return;
+      }
+
+      const { db } = await getMongoConnection();
+      const appointment = await db
+        .collection<AppointmentForConsultation>(APPOINTMENT_COLLECTION)
+        .findOne({ _id: new ObjectId(appointmentId) });
+      if (!appointment) {
+        response.status(404).json({ success: false, message: "Appointment not found." });
+        return;
+      }
+
+      // Ownership — owning patient অথবা assigned doctor/operator।
+      const actorId = new ObjectId(actor.id);
+      const isPatient =
+        actor.role === "user" &&
+        appointment.patientId instanceof ObjectId &&
+        appointment.patientId.equals(actorId);
+      const isAssigned =
+        (actor.role === "doctor" || actor.role === "operator") &&
+        appointment.doctorUserId instanceof ObjectId &&
+        appointment.doctorUserId.equals(actorId);
+      if (!isPatient && !isAssigned) {
+        response.status(403).json({ success: false, message: "Access denied." });
+        return;
+      }
+
+      const readiness = await getMeetingReadiness(db, appointment);
+      response.json({
+        success: true,
+        data: {
+          appointmentId,
+          mode: appointment.mode,
+          appointmentStatus: appointment.status,
+          readiness,
+          canJoin: readiness === "ready" && isPatient,
+          canStart: isAssigned && appointment.status === "confirmed",
+        },
+      });
+    } catch (error) {
+      next(error);
     }
   },
 );

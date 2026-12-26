@@ -6,11 +6,9 @@ import { getMongoConnection } from "../config/database.js";
 import { getPaymentConfig } from "../config/env.js";
 import { APPOINTMENT_COLLECTION, ensureAppointmentIndexes } from "../lib/appointments.js";
 import {
-  calculateCommissionSnapshot,
   commissionConfigSchema,
   ensureCommissionIndexes,
   normalizeCommissionInput,
-  resolveCommissionConfig,
   serializeCommissionConfig,
   COMMISSION_CONFIG_COLLECTION,
   type CommissionConfigDocument,
@@ -25,9 +23,7 @@ import {
 import {
   ensureInvoiceIndexes,
   ensureInvoiceForAppointment,
-  INVOICE_COLLECTION,
   serializeInvoice,
-  type InvoiceDocument,
 } from "../lib/invoices.js";
 import { toCsv, toMinor } from "../lib/money.js";
 import {

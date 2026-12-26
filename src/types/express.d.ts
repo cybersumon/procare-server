@@ -13,6 +13,8 @@ export interface AuthenticatedUser {
   email: string;
   role: UserRole;
   accountStatus: AccountStatus;
+  /** JWT `iat` (seconds) — recent-authentication যাচাইয়ের জন্য। */
+  issuedAt?: number;
 }
 
 declare global {

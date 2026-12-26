@@ -26,13 +26,44 @@ import {
   type MedicalDocumentDocument,
   type MedicalDocumentShareDocument,
 } from "../lib/medical-documents.js";
-import { scanMedicalDocument } from "../lib/medical-scanner.js";
+import { getScannerHealth, scanMedicalDocument } from "../lib/medical-scanner.js";
 import {
   MedicalStorageConfigError,
   MedicalStorageUnavailableError,
   generateStorageKey,
   getMedicalStorage,
 } from "../lib/medical-storage.js";
+import {
+  StorageConfigInUseError,
+  StorageConfigNotFoundError,
+  StorageConfigValidationError,
+  countDocumentsUsingConfig,
+  createStorageConfig,
+  deleteStorageConfig,
+  getActiveStorage,
+  getDefaultStorageConfig,
+  getEnvironmentStorageHealth,
+  getStorageUsage,
+  resolveStorageForDocument,
+  setDefaultStorageConfig,
+  testStorageConnection,
+  updateStorageConfig,
+} from "../lib/medical-storage-service.js";
+import {
+  MEDICAL_STORAGE_AUDIT_COLLECTION,
+  MEDICAL_STORAGE_CONFIG_COLLECTION,
+  UnsafeStorageEndpointError,
+  ensureStorageConfigIndexes,
+  serializeStorageAudit,
+  serializeStorageConfig,
+  storageConfigInputSchema,
+  storageConfigUpdateSchema,
+  storagePolicySchema,
+  type MedicalStorageAuditDocument,
+  type MedicalStorageConfigDocument,
+} from "../lib/medical-storage-config.js";
+import { isSecretPersistenceAvailable } from "../lib/medical-config-crypto.js";
+import { medicalDocumentUploadRateLimit } from "../lib/medical-document-rate-limit.js";
 import { requireAuth } from "../middleware/auth.middleware.js";
 import { requireRole } from "../middleware/role.middleware.js";
 
@@ -119,6 +150,25 @@ function maxPatientBytes(): number {
   return getMedicalStorageConfig().MEDICAL_MAX_PATIENT_BYTES ?? DEFAULT_MAX_PATIENT_BYTES;
 }
 
+/**
+ * Admin-নির্ধারিত storage policy (DB) থেকে limit পড়ি; না থাকলে env default।
+ * Policy DB-তে থাকলে সেটিই authoritative — env শুধু fallback।
+ */
+async function resolveStorageLimits(db: Db): Promise<{
+  maxFileBytes: number;
+  maxPatientBytes: number;
+}> {
+  const policy = await db
+    .collection("medical_storage_policy")
+    .findOne({ _id: "default" as unknown as ObjectId });
+  return {
+    maxFileBytes:
+      typeof policy?.maxFileBytes === "number" ? policy.maxFileBytes : maxFileBytes(),
+    maxPatientBytes:
+      typeof policy?.maxPatientBytes === "number" ? policy.maxPatientBytes : maxPatientBytes(),
+  };
+}
+
 /** Upload body parser — limit config থেকে প্রতি request-এ নির্ধারিত হয়। */
 const medicalDocumentBodyParser: RequestHandler = (request, response, next) => {
   const parser = express.raw({ type: "*/*", limit: maxFileBytes() });
@@ -183,12 +233,14 @@ async function doctorHasDocumentAccess(
 
   for (const share of shares) {
     if (!share.appointmentId) return true;
+    // Appointment-scoped consent: share-এর appointment এখনো active (confirmed/in_progress)
+    // হতে হবে — completed/cancelled appointment-এর share দিয়ে direct preview/download নয়।
     const appointment = await db.collection(APPOINTMENT_COLLECTION).findOne(
       {
         _id: share.appointmentId,
         patientId: document.patientId,
         doctorUserId,
-        status: { $in: ["confirmed", "in_progress", "completed"] },
+        status: { $in: ["confirmed", "in_progress"] },
       },
       { projection: { _id: 1 } },
     );
@@ -232,6 +284,7 @@ router.post(
   privateNoStore,
   authMiddleware,
   requireRole("user"),
+  medicalDocumentUploadRateLimit,
   medicalDocumentBodyParser,
   medicalDocumentBodyErrorHandler,
   async (request: express.Request, response: express.Response, next: express.NextFunction) => {
@@ -265,13 +318,17 @@ router.post(
       const declaredMime = request.get("Content-Type") ?? "";
       const data = request.body;
 
+      const { db } = await connectionProvider();
+      await Promise.all([ensureMedicalDocumentIndexes(db), ensureAppointmentIndexes(db)]);
+      const limits = await resolveStorageLimits(db);
+
       let validated;
       try {
         validated = validateMedicalFile({
           data: Buffer.isBuffer(data) ? data : Buffer.alloc(0),
           filename,
           declaredMimeType: declaredMime,
-          maxFileBytes: maxFileBytes(),
+          maxFileBytes: limits.maxFileBytes,
         });
       } catch (error) {
         if (error instanceof InvalidMedicalFileError) {
@@ -280,9 +337,6 @@ router.post(
         }
         throw error;
       }
-
-      const { db } = await connectionProvider();
-      await Promise.all([ensureMedicalDocumentIndexes(db), ensureAppointmentIndexes(db)]);
 
       // Appointment ownership যাচাই — অন্য patient-এর appointment-এ associate করা যাবে না।
       let appointmentId: ObjectId | null = null;
@@ -312,7 +366,7 @@ router.post(
       // `$expr` filter-এর কারণে quota ছাড়ালে update-ই হয় না, তাই concurrent
       // দুটি upload একসঙ্গে limit পার করতে পারে না এবং rollback-এর দরকার হয় না।
       const quotaCollection = db.collection("medical_document_quotas");
-      const limit = maxPatientBytes();
+      const limit = limits.maxPatientBytes;
       const quotaResult = await quotaCollection.findOneAndUpdate(
         {
           patientId: actorId,
@@ -339,9 +393,12 @@ router.post(
         return;
       }
 
-      // Storage-এ লিখি — opaque server-generated key।
+      // Storage-এ লিখি — active DB configuration (থাকলে) নাহলে env fallback।
+      let activeConfigId: ObjectId | null = null;
       try {
-        storage = getMedicalStorage();
+        const active = await getActiveStorage(db);
+        storage = active.storage;
+        activeConfigId = active.configId;
       } catch (error) {
         await quotaCollection.updateOne(
           { patientId: actorId },
@@ -440,6 +497,7 @@ router.post(
         originalFilename: filename.trim(),
         storageKey,
         storageProvider: storage.provider,
+        storageConfigId: activeConfigId,
         mimeType: validated.mimeType,
         sizeBytes: validated.sizeBytes,
         sha256: validated.sha256,
@@ -690,9 +748,9 @@ router.delete("/:id", privateNoStore, authMiddleware, requireRole("user"), async
         { $set: { revokedAt: now, revokedBy: patientId, updatedAt: now } },
       );
 
-    // Storage deletion চেষ্টা — ব্যর্থ হলে pending_deletion cleanup-এ থাকবে।
+    // Storage deletion চেষ্টা — document-এর নিজের configuration ব্যবহার করি।
     try {
-      const storage = getMedicalStorage();
+      const storage = await resolveStorageForDocument(db, existing);
       await storage.delete(existing.storageKey);
       await collection.updateOne(
         { _id: existing._id },
@@ -786,7 +844,8 @@ async function serveDocument(
 
     let storage;
     try {
-      storage = getMedicalStorage();
+      // Document-এর নিজের immutable configuration — provider বদলালেও accessible।
+      storage = await resolveStorageForDocument(db, document);
     } catch {
       response.status(503).json({ success: false, message: "Medical document storage is unavailable." });
       return;
@@ -1157,8 +1216,32 @@ router.get(
 );
 
 // ───────────────────────────────────────────────
-// Admin: storage health (কোনো clinical data নয়)
+// Admin: storage settings (Phase 16B.4.2)
 // ───────────────────────────────────────────────
+
+/** Admin storage routes-এর জন্য actor id। */
+function adminActorId(request: express.Request): ObjectId | null {
+  const id = request.authUser?.id;
+  return id && ObjectId.isValid(id) ? new ObjectId(id) : null;
+}
+
+/** Recent authentication যাচাই — JWT `iat` 15 মিনিটের মধ্যে হতে হবে। */
+function hasRecentAuthentication(request: express.Request): boolean {
+  const issuedAt = request.authUser?.issuedAt;
+  if (typeof issuedAt !== "number") return false;
+  return Date.now() - issuedAt * 1000 <= 15 * 60 * 1000;
+}
+
+const recentAuthRequired: RequestHandler = (request, response, next) => {
+  if (!hasRecentAuthentication(request)) {
+    response.status(403).json({
+      success: false,
+      message: "Recent authentication is required for this change. Please sign in again.",
+    });
+    return;
+  }
+  next();
+};
 
 router.get(
   "/admin/storage-health",
@@ -1167,11 +1250,27 @@ router.get(
   requireRole("admin"),
   async (_request, response, next) => {
     try {
-      const storage = getMedicalStorage();
-      const health = await storage.healthCheck();
-      response.status(health.ok ? 200 : 503).json({
-        success: health.ok,
-        data: { provider: storage.provider, ok: health.ok, reason: health.reason ?? null },
+      const { db } = await connectionProvider();
+      await ensureStorageConfigIndexes(db);
+      const defaultConfig = await getDefaultStorageConfig(db);
+      if (defaultConfig) {
+        const { buildStorageFromConfig } = await import("../lib/medical-storage-service.js");
+        const health = await buildStorageFromConfig(defaultConfig).healthCheck();
+        response.status(health.ok ? 200 : 503).json({
+          success: health.ok,
+          data: {
+            provider: defaultConfig.provider,
+            configId: String(defaultConfig._id),
+            ok: health.ok,
+            reason: health.reason ?? null,
+          },
+        });
+        return;
+      }
+      const envHealth = await getEnvironmentStorageHealth();
+      response.status(envHealth.ok ? 200 : 503).json({
+        success: envHealth.ok,
+        data: { ...envHealth, configId: null },
       });
     } catch (error) {
       if (error instanceof MedicalStorageConfigError) {
@@ -1181,6 +1280,352 @@ router.get(
         });
         return;
       }
+      next(error);
+    }
+  },
+);
+
+/** GET /admin/storage — overview: configs, usage, health, recent tests, audit। */
+router.get(
+  "/admin/storage",
+  privateNoStore,
+  authMiddleware,
+  requireRole("admin"),
+  async (_request, response, next) => {
+    try {
+      const { db } = await connectionProvider();
+      await ensureStorageConfigIndexes(db);
+
+      const configs = await db
+        .collection<MedicalStorageConfigDocument>(MEDICAL_STORAGE_CONFIG_COLLECTION)
+        .find({})
+        .sort({ isDefault: -1, createdAt: -1 })
+        .toArray();
+
+      const usage = await getStorageUsage(db);
+      const envHealth = await getEnvironmentStorageHealth();
+      const audit = await db
+        .collection<MedicalStorageAuditDocument>(MEDICAL_STORAGE_AUDIT_COLLECTION)
+        .find({})
+        .sort({ createdAt: -1 })
+        .limit(20)
+        .toArray();
+
+      const defaultConfig = configs.find((config) => config.isDefault) ?? null;
+      const policy = await db
+        .collection("medical_storage_policy")
+        .findOne({ _id: "default" as unknown as ObjectId });
+      const scannerHealth = await getScannerHealth();
+
+      response.json({
+        success: true,
+        data: {
+          configs: configs.map(serializeStorageConfig),
+          defaultConfigId: defaultConfig ? String(defaultConfig._id) : null,
+          usage,
+          environmentHealth: envHealth,
+          secretPersistenceAvailable: isSecretPersistenceAvailable(),
+          scannerHealth,
+          policy: {
+            maxFileBytes: policy?.maxFileBytes ?? null,
+            maxPatientBytes: policy?.maxPatientBytes ?? null,
+          },
+          audit: audit.map(serializeStorageAudit),
+        },
+      });
+    } catch (error) {
+      next(error);
+    }
+  },
+);
+
+/** POST /admin/storage/configs — নতুন provider configuration। */
+router.post(
+  "/admin/storage/configs",
+  privateNoStore,
+  authMiddleware,
+  requireRole("admin"),
+  recentAuthRequired,
+  async (request, response, next) => {
+    try {
+      const parsed = storageConfigInputSchema.safeParse(request.body);
+      if (!parsed.success) {
+        response.status(400).json({
+          success: false,
+          message: parsed.error.issues[0]?.message ?? "Invalid storage configuration.",
+        });
+        return;
+      }
+
+      const { db } = await connectionProvider();
+      await ensureStorageConfigIndexes(db);
+      const created = await createStorageConfig(db, parsed.data, adminActorId(request));
+      response.status(201).json({ success: true, data: serializeStorageConfig(created) });
+    } catch (error) {
+      if (error instanceof StorageConfigValidationError || error instanceof UnsafeStorageEndpointError) {
+        response.status(400).json({ success: false, message: error.message });
+        return;
+      }
+      next(error);
+    }
+  },
+);
+
+/** PATCH /admin/storage/configs/:id — configuration update (credential replacement সহ)। */
+router.patch(
+  "/admin/storage/configs/:id",
+  privateNoStore,
+  authMiddleware,
+  requireRole("admin"),
+  recentAuthRequired,
+  async (request, response, next) => {
+    try {
+      const id = request.params.id;
+      const parsed = storageConfigUpdateSchema.safeParse(request.body);
+      if (typeof id !== "string" || !ObjectId.isValid(id) || !parsed.success) {
+        response.status(400).json({ success: false, message: "Invalid storage configuration update." });
+        return;
+      }
+
+      const { db } = await connectionProvider();
+      await ensureStorageConfigIndexes(db);
+      const updated = await updateStorageConfig(
+        db,
+        new ObjectId(id),
+        parsed.data as Record<string, unknown>,
+        adminActorId(request),
+      );
+      response.json({ success: true, data: serializeStorageConfig(updated) });
+    } catch (error) {
+      if (error instanceof StorageConfigNotFoundError) {
+        response.status(404).json({ success: false, message: error.message });
+        return;
+      }
+      if (error instanceof StorageConfigValidationError || error instanceof UnsafeStorageEndpointError) {
+        response.status(400).json({ success: false, message: error.message });
+        return;
+      }
+      next(error);
+    }
+  },
+);
+
+/** POST /admin/storage/configs/:id/default — default provider পরিবর্তন। */
+router.post(
+  "/admin/storage/configs/:id/default",
+  privateNoStore,
+  authMiddleware,
+  requireRole("admin"),
+  recentAuthRequired,
+  async (request, response, next) => {
+    try {
+      const id = request.params.id;
+      if (typeof id !== "string" || !ObjectId.isValid(id)) {
+        response.status(400).json({ success: false, message: "Invalid configuration ID." });
+        return;
+      }
+
+      const { db } = await connectionProvider();
+      await ensureStorageConfigIndexes(db);
+      const updated = await setDefaultStorageConfig(db, new ObjectId(id), adminActorId(request));
+      response.json({ success: true, data: serializeStorageConfig(updated) });
+    } catch (error) {
+      if (error instanceof StorageConfigNotFoundError) {
+        response.status(404).json({ success: false, message: error.message });
+        return;
+      }
+      if (error instanceof StorageConfigValidationError) {
+        response.status(400).json({ success: false, message: error.message });
+        return;
+      }
+      next(error);
+    }
+  },
+);
+
+/** DELETE /admin/storage/configs/:id — document reference থাকলে প্রত্যাখ্যাত। */
+router.delete(
+  "/admin/storage/configs/:id",
+  privateNoStore,
+  authMiddleware,
+  requireRole("admin"),
+  recentAuthRequired,
+  async (request, response, next) => {
+    try {
+      const id = request.params.id;
+      if (typeof id !== "string" || !ObjectId.isValid(id)) {
+        response.status(400).json({ success: false, message: "Invalid configuration ID." });
+        return;
+      }
+
+      const { db } = await connectionProvider();
+      await ensureStorageConfigIndexes(db);
+      await deleteStorageConfig(db, new ObjectId(id), adminActorId(request));
+      response.json({ success: true, id });
+    } catch (error) {
+      if (error instanceof StorageConfigNotFoundError) {
+        response.status(404).json({ success: false, message: error.message });
+        return;
+      }
+      if (error instanceof StorageConfigInUseError) {
+        response.status(409).json({ success: false, message: error.message });
+        return;
+      }
+      if (error instanceof StorageConfigValidationError) {
+        response.status(400).json({ success: false, message: error.message });
+        return;
+      }
+      next(error);
+    }
+  },
+);
+
+/** POST /admin/storage/configs/:id/test — real connection test (synthetic object)। */
+router.post(
+  "/admin/storage/configs/:id/test",
+  privateNoStore,
+  authMiddleware,
+  requireRole("admin"),
+  async (request, response, next) => {
+    try {
+      const id = request.params.id;
+      if (typeof id !== "string" || !ObjectId.isValid(id)) {
+        response.status(400).json({ success: false, message: "Invalid configuration ID." });
+        return;
+      }
+
+      const { db } = await connectionProvider();
+      await ensureStorageConfigIndexes(db);
+      const config = await db
+        .collection<MedicalStorageConfigDocument>(MEDICAL_STORAGE_CONFIG_COLLECTION)
+        .findOne({ _id: new ObjectId(id) });
+      if (!config) {
+        response.status(404).json({ success: false, message: "Storage configuration not found." });
+        return;
+      }
+
+      const { buildStorageFromConfig, recordStorageAudit } = await import(
+        "../lib/medical-storage-service.js"
+      );
+      const result = await testStorageConnection(buildStorageFromConfig(config));
+
+      await db
+        .collection<MedicalStorageConfigDocument>(MEDICAL_STORAGE_CONFIG_COLLECTION)
+        .updateOne(
+          { _id: config._id },
+          {
+            $set: {
+              lastTestedAt: new Date(),
+              lastTestStatus: result.ok ? "success" : "failed",
+              lastTestMessage: result.message,
+              updatedAt: new Date(),
+            },
+          },
+        );
+      await recordStorageAudit(db, {
+        configId: config._id,
+        provider: config.provider,
+        actorId: adminActorId(request),
+        action: "connection_test",
+        outcome: result.ok ? "success" : "failed",
+        metadata: { provider: config.provider, durationMs: result.durationMs },
+      });
+
+      response.status(result.ok ? 200 : 502).json({ success: result.ok, data: result });
+    } catch (error) {
+      if (error instanceof MedicalStorageConfigError || error instanceof UnsafeStorageEndpointError) {
+        response.status(400).json({ success: false, message: error.message });
+        return;
+      }
+      next(error);
+    }
+  },
+);
+
+/** GET /admin/storage/configs/:id/usage — document reference count (delete guard)। */
+router.get(
+  "/admin/storage/configs/:id/usage",
+  privateNoStore,
+  authMiddleware,
+  requireRole("admin"),
+  async (request, response, next) => {
+    try {
+      const id = request.params.id;
+      if (typeof id !== "string" || !ObjectId.isValid(id)) {
+        response.status(400).json({ success: false, message: "Invalid configuration ID." });
+        return;
+      }
+      const { db } = await connectionProvider();
+      await ensureStorageConfigIndexes(db);
+      const documents = await countDocumentsUsingConfig(db, new ObjectId(id));
+      response.json({ success: true, data: { documents } });
+    } catch (error) {
+      next(error);
+    }
+  },
+);
+
+/** GET /admin/storage/audit — storage configuration audit history। */
+router.get(
+  "/admin/storage/audit",
+  privateNoStore,
+  authMiddleware,
+  requireRole("admin"),
+  async (request, response, next) => {
+    try {
+      const limit = Math.min(Number(request.query.limit ?? 50) || 50, 200);
+      const { db } = await connectionProvider();
+      await ensureStorageConfigIndexes(db);
+      const entries = await db
+        .collection<MedicalStorageAuditDocument>(MEDICAL_STORAGE_AUDIT_COLLECTION)
+        .find({})
+        .sort({ createdAt: -1 })
+        .limit(limit)
+        .toArray();
+      response.json({ success: true, data: entries.map(serializeStorageAudit) });
+    } catch (error) {
+      next(error);
+    }
+  },
+);
+
+/** PATCH /admin/storage/policy — file size ও patient quota। */
+router.patch(
+  "/admin/storage/policy",
+  privateNoStore,
+  authMiddleware,
+  requireRole("admin"),
+  recentAuthRequired,
+  async (request, response, next) => {
+    try {
+      const parsed = storagePolicySchema.safeParse(request.body);
+      if (!parsed.success) {
+        response.status(400).json({ success: false, message: "Invalid storage policy." });
+        return;
+      }
+      const { db } = await connectionProvider();
+      await ensureStorageConfigIndexes(db);
+      const collection = db.collection("medical_storage_policy");
+      const updated = await collection.findOneAndUpdate(
+        { _id: "default" as unknown as ObjectId },
+        {
+          $set: {
+            maxFileBytes: parsed.data.maxFileBytes ?? null,
+            maxPatientBytes: parsed.data.maxPatientBytes ?? null,
+            updatedBy: adminActorId(request),
+            updatedAt: new Date(),
+          },
+        },
+        { upsert: true, returnDocument: "after" },
+      );
+      response.json({
+        success: true,
+        data: {
+          maxFileBytes: updated?.maxFileBytes ?? null,
+          maxPatientBytes: updated?.maxPatientBytes ?? null,
+        },
+      });
+    } catch (error) {
       next(error);
     }
   },

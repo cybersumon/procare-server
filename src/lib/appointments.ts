@@ -98,6 +98,43 @@ export function canDoctorTransitionStatus(
   return false;
 }
 
+/**
+ * একটি appointment-এ actor-এর access আছে কি না।
+ * Patient কেবল নিজের appointment, doctor কেবল assigned appointment, admin সব দেখতে পারেন।
+ * ObjectId ও string দুটো রূপই সমর্থন করি (DB record বনাম JWT subject)।
+ */
+export function canAccessAppointment(
+  actor: { id: string; role: string },
+  appointment: { patientId: unknown; doctorUserId: unknown },
+): boolean {
+  if (actor.role === "admin") return true;
+  if (!ObjectId.isValid(actor.id)) return false;
+  const actorId = new ObjectId(actor.id);
+  const matches = (value: unknown): boolean =>
+    value instanceof ObjectId ? value.equals(actorId) : String(value) === actor.id;
+  if (actor.role === "user") return matches(appointment.patientId);
+  if (actor.role === "doctor" || actor.role === "operator") {
+    return matches(appointment.doctorUserId);
+  }
+  return false;
+}
+
+/**
+ * কেবল owning patient-ই নিজের appointment cancel করতে পারেন।
+ * Doctor/operator/admin এই predicate-এ অনুমোদিত নন।
+ */
+export function canPatientCancelAppointment(
+  actor: { id: string; role: string },
+  appointment: { patientId: unknown; status: unknown },
+): boolean {
+  if (actor.role !== "user" || !ObjectId.isValid(actor.id)) return false;
+  if (appointment.status !== "pending") return false;
+  const patientId = appointment.patientId;
+  return patientId instanceof ObjectId
+    ? patientId.equals(new ObjectId(actor.id))
+    : String(patientId) === actor.id;
+}
+
 export function generateBookingReference(): string {
   return `PRC-${crypto.randomBytes(4).toString("hex").toUpperCase()}`;
 }

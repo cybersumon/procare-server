@@ -146,6 +146,79 @@ test("doctor discovery ANDs all filters, escapes user text, and shares page/coun
   assert.deepEqual(pipelines.count[pipelines.count.length - 1], { $count: "total" });
 });
 
+test("doctor discovery supports experience and availability filters without inventing data", () => {
+  // minExperience — experienceYears >= মান; না থাকলে doctor বাদ পড়ে।
+  const withExperience = publicDoctorQuerySchema.parse({ minExperience: "10" });
+  const experienceMatch = buildPublicDoctorMatch(withExperience);
+  assert.deepEqual(experienceMatch.experienceYears, { $gte: 10 });
+
+  // minExperience সীমার বাইরে প্রত্যাখ্যাত।
+  assert.equal(publicDoctorQuerySchema.safeParse({ minExperience: "-1" }).success, false);
+  assert.equal(publicDoctorQuerySchema.safeParse({ minExperience: "71" }).success, false);
+
+  // availability — শুধু অনুমোদিত মান।
+  assert.equal(publicDoctorQuerySchema.safeParse({ availability: "any" }).success, true);
+  assert.equal(publicDoctorQuerySchema.safeParse({ availability: "online" }).success, true);
+  assert.equal(publicDoctorQuerySchema.safeParse({ availability: "in_person" }).success, true);
+  assert.equal(publicDoctorQuerySchema.safeParse({ availability: "telepathy" }).success, false);
+
+  // availability summary সবসময় হিসাব হয় — card-এ প্রকৃত next slot দেখানোর জন্য।
+  const withoutAvailability = buildPublicDoctorPipelines(publicDoctorQuerySchema.parse({}));
+  const summaryLookup = withoutAvailability.data.find(
+    (stage) => "$lookup" in stage && stage.$lookup?.from === "schedules",
+  );
+  assert.ok(summaryLookup, "availability summary lookup must always exist");
+  const summaryPipeline = summaryLookup.$lookup.pipeline as Record<string, unknown>[];
+  assert.ok(summaryPipeline.some((stage) => "$unwind" in stage));
+  assert.ok(
+    summaryPipeline.some(
+      (stage) =>
+        "$match" in stage &&
+        typeof (stage.$match as Record<string, unknown>)["slots.startAt"] === "object",
+    ),
+  );
+  // availability ফিল্টার না থাকলে কোনো filter stage যোগ হয় না।
+  assert.equal(
+    withoutAvailability.data.some(
+      (stage) => "$match" in stage && "nextAvailableAt" in (stage.$match as Record<string, unknown>),
+    ),
+    false,
+  );
+
+  // availability ফিল্টার থাকলে summary-এর ফলাফলের উপর filter stage যোগ হয়।
+  const now = new Date("2026-12-26T00:00:00.000Z");
+  const withAvailability = buildPublicDoctorPipelines(
+    publicDoctorQuerySchema.parse({ availability: "online" }),
+    now,
+  );
+  assert.ok(
+    withAvailability.data.some(
+      (stage) =>
+        "$match" in stage &&
+        JSON.stringify((stage.$match as Record<string, unknown>).availableModes) ===
+          JSON.stringify("online"),
+    ),
+  );
+  // `any` — যেকোনো mode-এ আসন্ন slot থাকলেই যথেষ্ট।
+  const withAny = buildPublicDoctorPipelines(
+    publicDoctorQuerySchema.parse({ availability: "any" }),
+    now,
+  );
+  assert.ok(
+    withAny.data.some(
+      (stage) =>
+        "$match" in stage &&
+        JSON.stringify((stage.$match as Record<string, unknown>).nextAvailableAt) ===
+          JSON.stringify({ $ne: null }),
+    ),
+  );
+  // count pipeline-এও একই availability stage থাকে, যাতে total সঠিক হয়।
+  assert.equal(
+    withAvailability.count.some((stage) => "$lookup" in stage && stage.$lookup?.from === "schedules"),
+    true,
+  );
+});
+
 test("doctor discovery validates pagination, allowlists sorting, filters ineligible doctors, and handles empty totals", () => {
   assert.deepEqual(publicDoctorQuerySchema.parse({}), {
     page: 1,

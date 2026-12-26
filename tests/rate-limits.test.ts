@@ -360,12 +360,18 @@ test("health and SSLCommerz callbacks remain outside the feature rate limits", a
   assert.equal(healthResponse.status, 200);
 
   for (const callback of ["success", "fail", "cancel", "ipn"]) {
+    // `Accept: application/json` দিলে callback redirect না করে JSON রেসপন্স দেয়
+    // (sendCallbackOutcome-এর ডকুমেন্টেড আচরণ)। এতে test frontend server-এর
+    // উপর নির্ভরশীল থাকে না — redirect follow করে CLIENT_URL-এ যাওয়ার দরকার নেই।
     const response = await fetch(`${baseUrl}/api/payments/${callback}`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", Accept: "application/json" },
       body: "{}",
+      redirect: "manual",
     });
     assert.notEqual(response.status, 429, callback);
     assert.equal(response.headers.has("retry-after"), false, callback);
+    // Callback গুলো redirect (303) নয়, বরং JSON রেসপন্স দেয়।
+    assert.equal(response.status, 400, callback);
   }
 });

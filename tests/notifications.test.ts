@@ -7,6 +7,7 @@ import app from "../src/index.js";
 import {
   appointmentBookedEvents,
   appointmentCancelledEvents,
+  appointmentReminderEvent,
   appointmentRescheduledEvents,
   clearNotifications,
   consultationCompletedEvent,
@@ -14,6 +15,7 @@ import {
   countUnreadNotifications,
   createNotification,
   deleteNotification,
+  followUpReminderEvent,
   listNotifications,
   markAllNotificationsRead,
   markNotificationRead,
@@ -25,6 +27,7 @@ import {
   prescriptionAvailableEvent,
   type NotificationDocument,
 } from "../src/lib/notifications.js";
+import { runReminderCycle } from "../src/lib/reminder-scheduler.js";
 
 test("reschedule notifications use a unique event key for each successful version", () => {
   const appointmentId = new ObjectId();
@@ -401,4 +404,124 @@ test("notification persistence failures are logged without propagating into busi
   assert.equal(warnings.length, 1);
   assert.deepEqual(warnings[0]?.[0], "Notification persistence failed.");
   assert.doesNotMatch(JSON.stringify(warnings), /private notification payload/i);
+});
+
+test("reminder events use distinct event keys per window and per follow-up", () => {
+  const appointmentId = new ObjectId();
+  const patientId = new ObjectId();
+  const consultationId = new ObjectId();
+
+  const oneHour = appointmentReminderEvent({ appointmentId, patientId, windowLabel: "1 hour" });
+  const day = appointmentReminderEvent({ appointmentId, patientId, windowLabel: "24 hours" });
+  assert.notEqual(oneHour.eventKey, day.eventKey);
+  assert.equal(oneHour.type, "appointment_reminder");
+  assert.equal(oneHour.resourceType, "appointment");
+  // একই window দুবার — একই key (duplicate প্রতিরোধ)।
+  assert.equal(
+    appointmentReminderEvent({ appointmentId, patientId, windowLabel: "1 hour" }).eventKey,
+    oneHour.eventKey,
+  );
+
+  const followUp = followUpReminderEvent({
+    consultationId,
+    patientId,
+    doctorName: "Dr. Farhana Rahman",
+  });
+  assert.equal(followUp.type, "follow_up_reminder");
+  assert.equal(followUp.resourceType, "consultation");
+  assert.equal(followUp.eventKey.includes(consultationId.toHexString()), true);
+  // Reminder message-এ কোনো diagnosis/medication নির্দেশ নেই।
+  assert.equal(/diagnos|medicine|dose|mg/i.test(followUp.message), false);
+  assert.equal(/diagnos|medicine|dose|mg/i.test(oneHour.message), false);
+});
+
+test("reminder cycle creates appointment and follow-up reminders without duplicates", async () => {
+  const now = new Date("2026-12-26T12:00:00.000Z");
+  const patientId = new ObjectId();
+  const appointmentId = new ObjectId();
+  const consultationId = new ObjectId();
+
+  // 1 hour window-এ একটি confirmed appointment।
+  const appointment = {
+    _id: appointmentId,
+    patientId,
+    status: "confirmed",
+    startAt: new Date(now.getTime() + 60 * 60 * 1000),
+  };
+  // followUpDate অতীত — reminder প্রাপ্য।
+  const consultation = {
+    _id: consultationId,
+    patientId,
+    doctorName: "Dr. Farhana Rahman",
+    followUpDate: new Date(now.getTime() - 60 * 60 * 1000),
+  };
+
+  const notifications: NotificationDocument[] = [];
+  const matches = (document: Document, filter: Document): boolean =>
+    Object.entries(filter).every(([key, value]) => {
+      const current = document[key];
+      if (value === null) return current === null || current === undefined;
+      if (current instanceof ObjectId && value instanceof ObjectId) return current.equals(value);
+      if (typeof value === "object" && value !== null && "$gte" in value) {
+        return current instanceof Date && current >= (value as { $gte: Date }).$gte;
+      }
+      return current === value;
+    });
+
+  const notificationCollection = {
+    createIndex: async () => "idx",
+    updateOne: async (filter: Document, update: Document) => {
+      const existing = notifications.find((document) => matches(document, filter));
+      if (existing) return { matchedCount: 1, modifiedCount: 0, upsertedCount: 0 };
+      const fields = update.$setOnInsert as NotificationDocument | undefined;
+      if (!fields) return { matchedCount: 0, modifiedCount: 0, upsertedCount: 0 };
+      notifications.push(fields);
+      return { matchedCount: 0, modifiedCount: 0, upsertedCount: 1 };
+    },
+  };
+
+  const appointmentCollection = {
+    find: (filter: Document) => ({
+      limit: () => ({
+        toArray: async () =>
+          matches(appointment, filter) &&
+          appointment.startAt >= (filter.startAt as { $gte: Date }).$gte &&
+          appointment.startAt <= (filter.startAt as { $lte: Date }).$lte
+            ? [appointment]
+            : [],
+      }),
+    }),
+  };
+
+  const consultationCollection = {
+    find: (filter: Document) => ({
+      limit: () => ({
+        toArray: async () =>
+          consultation.followUpDate <= (filter.followUpDate as { $lte: Date }).$lte
+            ? [consultation]
+            : [],
+      }),
+    }),
+  };
+
+  const db = {
+    collection(name: string) {
+      if (name === "notifications") return notificationCollection;
+      if (name === "appointments") return appointmentCollection;
+      if (name === "consultations") return consultationCollection;
+      throw new Error(`Unexpected collection: ${name}`);
+    },
+  } as unknown as Db;
+
+  const first = await runReminderCycle(db, now);
+  assert.equal(first.appointmentReminders, 1);
+  assert.equal(first.followUpReminders, 1);
+  assert.equal(notifications.length, 2);
+
+  // দ্বিতীয় cycle — duplicate তৈরি হয় না।
+  const second = await runReminderCycle(db, now);
+  assert.equal(second.appointmentReminders, 0);
+  assert.equal(second.followUpReminders, 0);
+  assert.equal(notifications.length, 2);
+  assert.equal(second.skipped, 2);
 });

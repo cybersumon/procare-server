@@ -1,4 +1,4 @@
-import { ObjectId, type Db, type MongoClient } from "mongodb";
+import { ObjectId, type Db } from "mongodb";
 import { z } from "zod";
 
 import { PAYMENT_COLLECTION, PAYMENT_CURRENCY } from "./payments.js";

@@ -125,6 +125,81 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+/**
+ * একটি schedule document-এর `slots` array থেকে শুধু বুকযোগ্য slot বের করি।
+ * বাদ পড়ে: malformed slot, অতীতের slot, `booked`/`blocked` slot, এবং
+ * এখনো মেয়াদ শেষ হয়নি এমন `held` slot। মেয়াদোত্তীর্ণ `held` slot আবার available।
+ * Pure function — DB ছাড়াই unit test করা যায়।
+ */
+export function extractPublicAvailableSlots(
+  schedule: Record<string, unknown>,
+  now = new Date(),
+): PublicAvailableSlot[] {
+  const scheduleDate = String(schedule.localDate ?? "");
+  const slots = Array.isArray(schedule.slots) ? schedule.slots : [];
+
+  return slots.flatMap((candidate): PublicAvailableSlot[] => {
+    if (!isRecord(candidate)) return [];
+    const slot = candidate;
+    if (
+      typeof slot.slotId !== "string" ||
+      typeof slot.start !== "string" ||
+      typeof slot.end !== "string" ||
+      typeof slot.fee !== "number" ||
+      !Number.isFinite(slot.fee) ||
+      (slot.mode !== "online" && slot.mode !== "in_person")
+    ) {
+      return [];
+    }
+
+    const startAt = slot.startAt instanceof Date ? slot.startAt : new Date(String(slot.startAt));
+    const endAt = slot.endAt instanceof Date ? slot.endAt : new Date(String(slot.endAt));
+    if (
+      Number.isNaN(startAt.getTime()) ||
+      Number.isNaN(endAt.getTime()) ||
+      startAt.getTime() <= now.getTime() ||
+      endAt.getTime() <= startAt.getTime()
+    ) {
+      return [];
+    }
+
+    const isAvailable = slot.state === "available";
+    const isExpiredHold = slot.state === "held" && slot.expiresAt !== undefined;
+    const expiresAt = isExpiredHold
+      ? slot.expiresAt instanceof Date
+        ? slot.expiresAt
+        : new Date(String(slot.expiresAt))
+      : undefined;
+    if (
+      !isAvailable &&
+      (!isExpiredHold || !expiresAt || Number.isNaN(expiresAt.getTime()) || expiresAt.getTime() > now.getTime())
+    ) {
+      return [];
+    }
+
+    // Slot-এ facilityId থাকলে সেটি, নাহলে schedule-এর facilityId (পুরোনো record-এ null)।
+    const facilityId =
+      typeof slot.facilityId === "string"
+        ? slot.facilityId
+        : typeof schedule.facilityId === "string"
+          ? schedule.facilityId
+          : null;
+
+    return [{
+      slotId: slot.slotId,
+      localDate: scheduleDate,
+      start: slot.start,
+      end: slot.end,
+      startAt,
+      endAt,
+      fee: slot.fee,
+      mode: slot.mode,
+      state: "available",
+      facilityId,
+    }];
+  });
+}
+
 export async function listPublicAvailableSlots(
   db: Db,
   doctorId: ObjectId,
@@ -154,68 +229,5 @@ export async function listPublicAvailableSlots(
     .sort({ localDate: 1 })
     .toArray();
 
-  return schedules.flatMap((schedule) => {
-    const scheduleDate = String(schedule.localDate ?? "");
-    const slots = Array.isArray(schedule.slots) ? schedule.slots : [];
-    return slots.flatMap((candidate): PublicAvailableSlot[] => {
-      if (!isRecord(candidate)) return [];
-      const slot = candidate;
-      if (
-        typeof slot.slotId !== "string" ||
-        typeof slot.start !== "string" ||
-        typeof slot.end !== "string" ||
-        typeof slot.fee !== "number" ||
-        !Number.isFinite(slot.fee) ||
-        (slot.mode !== "online" && slot.mode !== "in_person")
-      ) {
-        return [];
-      }
-
-      const startAt = slot.startAt instanceof Date ? slot.startAt : new Date(String(slot.startAt));
-      const endAt = slot.endAt instanceof Date ? slot.endAt : new Date(String(slot.endAt));
-      if (
-        Number.isNaN(startAt.getTime()) ||
-        Number.isNaN(endAt.getTime()) ||
-        startAt.getTime() <= now.getTime() ||
-        endAt.getTime() <= startAt.getTime()
-      ) {
-        return [];
-      }
-
-      const isAvailable = slot.state === "available";
-      const isExpiredHold = slot.state === "held" && slot.expiresAt !== undefined;
-      const expiresAt = isExpiredHold
-        ? slot.expiresAt instanceof Date
-          ? slot.expiresAt
-          : new Date(String(slot.expiresAt))
-        : undefined;
-      if (
-        !isAvailable &&
-        (!isExpiredHold || !expiresAt || Number.isNaN(expiresAt.getTime()) || expiresAt.getTime() > now.getTime())
-      ) {
-        return [];
-      }
-
-      // Slot-এ facilityId থাকলে সেটি, নাহলে schedule-এর facilityId (পুরোনো record-এ null)।
-      const facilityId =
-        typeof slot.facilityId === "string"
-          ? slot.facilityId
-          : typeof schedule.facilityId === "string"
-            ? schedule.facilityId
-            : null;
-
-      return [{
-        slotId: slot.slotId,
-        localDate: scheduleDate,
-        start: slot.start,
-        end: slot.end,
-        startAt,
-        endAt,
-        fee: slot.fee,
-        mode: slot.mode,
-        state: "available",
-        facilityId,
-      }];
-    });
-  });
+  return schedules.flatMap((schedule) => extractPublicAvailableSlots(schedule, now));
 }
