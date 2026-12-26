@@ -23,6 +23,7 @@ import operatorRoutes from "./routes/operator.routes.js";
 import facilityRoutes from "./routes/facility.routes.js";
 import homepageRoutes from "./routes/homepage.routes.js";
 import wishlistRoutes from "./routes/wishlist.routes.js";
+import medicalDocumentRoutes from "./routes/medical-document.routes.js";
 import { errorHandler } from "./middleware/error.middleware.js";
 
 const app = express();
@@ -99,6 +100,7 @@ app.use("/api/operator", operatorRoutes);
 app.use("/api/facilities", facilityRoutes);
 app.use("/api/homepage", homepageRoutes);
 app.use("/api/wishlist", wishlistRoutes);
+app.use("/api/medical-documents", medicalDocumentRoutes);
 
 // অজানা API endpoint handling
 app.use((_request, response) => {

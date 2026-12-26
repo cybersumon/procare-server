@@ -530,3 +530,74 @@ export function getMainSeedConfig(): MainSeedConfig {
   applyConfiguredDnsServers(process.env.MONGODB_DNS_SERVERS);
   return parseMainSeedConfig();
 }
+// ───────────────────────────────────────────────
+// Medical document storage & scanner configuration
+// ───────────────────────────────────────────────
+
+/**
+ * `.env.example`-এ ফাঁকা placeholder (যেমন `MEDICAL_STORAGE_S3_BUCKET=`) থাকলে
+ * সেটি `undefined` হিসেবে গণ্য হবে — নাহলে optional field-ও validation-এ আটকে যায়।
+ */
+const blankToUndefined = (value: unknown): unknown => {
+  if (typeof value !== "string") return value;
+  const trimmed = value.trim();
+  return trimmed === "" ? undefined : trimmed;
+};
+
+const optionalTrimmedString = z.preprocess(blankToUndefined, z.string().trim().min(1).optional());
+const optionalUrl = z.preprocess(blankToUndefined, z.string().trim().url().optional());
+const optionalBooleanFlag = z.preprocess(
+  blankToUndefined,
+  z
+    .string()
+    .trim()
+    .transform((value) => value.toLowerCase() === "true")
+    .optional(),
+);
+const optionalInt = (min: number, max: number) =>
+  z.preprocess(blankToUndefined, z.coerce.number().int().min(min).max(max).optional());
+
+const medicalStorageConfigSchema = z.object({
+  MEDICAL_STORAGE_PROVIDER: z.preprocess(
+    blankToUndefined,
+    z.enum(["local", "s3"]).default("local"),
+  ),
+  MEDICAL_STORAGE_LOCAL_DIR: optionalTrimmedString,
+  MEDICAL_STORAGE_S3_BUCKET: optionalTrimmedString,
+  MEDICAL_STORAGE_S3_REGION: optionalTrimmedString,
+  MEDICAL_STORAGE_S3_ENDPOINT: optionalUrl,
+  MEDICAL_STORAGE_S3_ACCESS_KEY_ID: optionalTrimmedString,
+  MEDICAL_STORAGE_S3_SECRET_ACCESS_KEY: optionalTrimmedString,
+  MEDICAL_STORAGE_S3_FORCE_PATH_STYLE: optionalBooleanFlag,
+  MEDICAL_STORAGE_S3_SSE: z.preprocess(
+    blankToUndefined,
+    z.enum(["AES256", "aws:kms"]).optional(),
+  ),
+  MEDICAL_STORAGE_S3_KMS_KEY_ID: optionalTrimmedString,
+  MEDICAL_MAX_FILE_BYTES: optionalInt(1, 200 * 1024 * 1024),
+  MEDICAL_MAX_PATIENT_BYTES: optionalInt(1, 2 * 1024 * 1024 * 1024),
+  MEDICAL_SCANNER_PROVIDER: z.preprocess(
+    blankToUndefined,
+    z.enum(["clamav", "disabled"]).default("clamav"),
+  ),
+  MEDICAL_CLAMAV_HOST: optionalTrimmedString,
+  MEDICAL_CLAMAV_PORT: optionalInt(1, 65535),
+  MEDICAL_CLAMAV_TIMEOUT_MS: optionalInt(100, 120_000),
+  MEDICAL_SCANNER_DEV_BYPASS: optionalBooleanFlag,
+});
+
+export type MedicalStorageConfig = z.infer<typeof medicalStorageConfigSchema>;
+
+export function getMedicalStorageConfig(): MedicalStorageConfig {
+  loadDotenv({ quiet: true });
+  const result = medicalStorageConfigSchema.safeParse(process.env);
+  if (!result.success) {
+    const fields = [...new Set(result.error.issues.map((issue) => issue.path[0]))];
+    throw new Error(`Medical storage configuration is invalid: ${fields.join(", ")}.`);
+  }
+  return result.data;
+}
+
+export function isProductionEnvironment(): boolean {
+  return process.env.NODE_ENV === "production";
+}
